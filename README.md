@@ -67,6 +67,14 @@ keyboard included. This needs kitty or Ghostty (tmux works with
 
 ## Development
 
+| Directory | |
+| --- | --- |
+| [`xtext2ts/`](xtext2ts) | Generates the tree-sitter grammar from the upstream Xtext grammar |
+| [`tree-sitter-lf/`](tree-sitter-lf) | The generated grammar and parser, plus the scanner for `{= … =}` |
+| [`html/`](html) | The KLighD diagram viewer page served by `:LFDiagram` |
+| `queries/lf/` | Highlights, injections, folds, indents, locals, text objects |
+| `lua/lf/` | The plugin; `lua/lf/diagram/` is the diagram server, Chrome and kitty view |
+
 The grammar in `tree-sitter-lf/` is generated from the upstream Xtext grammar:
 
 ```sh
