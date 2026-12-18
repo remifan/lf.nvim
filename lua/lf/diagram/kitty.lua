@@ -2,7 +2,7 @@
 ---
 --- Images are shown through Unicode placeholders (U+10EEEE): the buffer holds
 --- placeholder cells whose foreground colour encodes the image id and whose
---- combining diacritics encode the row. The terminal draws the image there,
+--- combining diacritics encode the row and column. The terminal draws the image there,
 --- so it moves, scrolls, layers and hides exactly like text — in splits,
 --- floats and through tmux (with `allow-passthrough on`).
 --- See https://sw.kovidgoyal.net/kitty/graphics-protocol/#unicode-placeholders
@@ -40,16 +40,25 @@ local function diacritic(n)
   return diacritics[n + 1]
 end
 
---- Placeholder text for an image of `rows`×`cols` cells: each line starts with
---- an explicit row/column; the following columns are inferred by the terminal.
+--- Placeholder text for an image of `rows`×`cols` cells. Every cell carries
+--- its row and column: the terminal can only infer a bare cell from the cell
+--- drawn just before it, so part of a line redrawn on its own (from the cursor
+--- on, say) would otherwise show the wrong slice of the image or nothing.
+--- Columns past the last diacritic are left to inference.
 ---@param rows integer
 ---@param cols integer
 ---@return string[]
 function M.placeholder_lines(rows, cols)
+  diacritic(0) -- build the table
+  local explicit = math.min(cols, #diacritics)
   local lines = {}
-  local rest = M.PLACEHOLDER:rep(cols - 1)
+  local cells = {}
   for r = 0, math.min(rows, M.MAX_ROWS) - 1 do
-    lines[#lines + 1] = M.PLACEHOLDER .. diacritic(r) .. diacritic(0) .. rest
+    local row = M.PLACEHOLDER .. diacritics[r + 1]
+    for c = 1, explicit do
+      cells[c] = row .. diacritics[c]
+    end
+    lines[#lines + 1] = table.concat(cells, "", 1, explicit) .. M.PLACEHOLDER:rep(cols - explicit)
   end
   return lines
 end

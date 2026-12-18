@@ -412,14 +412,20 @@ test("kitty: placeholders and escape sequences", function()
   local kitty = require("lf.diagram.kitty")
   local lines = kitty.placeholder_lines(3, 5)
   eq(#lines, 3, "rows")
-  local row_marks = { 0x305, 0x30D, 0x30E }
+  local marks = { 0x305, 0x30D, 0x30E, 0x310, 0x312 }
   for r, line in ipairs(lines) do
     eq(vim.fn.strdisplaywidth(line), 5, "cells in row " .. r)
     local cps = vim.fn.str2list(line)
-    eq({ cps[1], cps[2], cps[3] }, { 0x10EEEE, row_marks[r], 0x305 }, "row/column diacritics of row " .. r)
-    eq(#cps, 3 + 4, "codepoints of row " .. r)
+    eq(#cps, 3 * 5, "every cell has its row and column (row " .. r .. ")")
+    for c = 1, 5 do
+      local i = (c - 1) * 3
+      eq({ cps[i + 1], cps[i + 2], cps[i + 3] }, { 0x10EEEE, marks[r], marks[c] }, ("cell %d,%d"):format(r, c))
+    end
   end
   eq(#kitty.placeholder_lines(400, 2), kitty.MAX_ROWS, "rows are capped")
+  local wide = kitty.placeholder_lines(1, 300)[1]
+  eq(vim.fn.strdisplaywidth(wide), 300, "wide rows keep their width")
+  eq(#vim.fn.str2list(wide), 3 * kitty.MAX_ROWS + 3, "columns past the diacritics are inferred")
 
   local data = string.rep("A", 9000)
   local seqs = kitty.encode(42, data, 10, 4)
@@ -591,6 +597,10 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   local buf = vim.api.nvim_win_get_buf(win)
   eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
   eq(vim.bo[buf].filetype, "lfdiagram")
+  vim.api.nvim_set_hl(0, "Normal", { fg = 0xdddddd, bg = 0x101010 })
+  vim.api.nvim_set_hl(0, "NormalNC", { bg = 0x202020 })
+  vim.api.nvim_exec_autocmds("ColorScheme", {})
+  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).bg, 0x101010, "image cells keep the Normal background (no redraw on focus change)")
 
   -- <CR> clicks the cell under the cursor (at its centre, in page pixels).
   vim.api.nvim_set_current_win(win)

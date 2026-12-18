@@ -266,6 +266,13 @@ Images reach the terminal as temporary files when it runs on the same machine
 new picture replaces the old one only once it has fully arrived, so a slow
 link makes updates lag but never blank or flicker.
 
+The image is drawn through the colour of the window's text, so a floating
+window blended over it ('winblend') blacks out the cells beneath. Plugins that
+flash the cursor this way, such as beacon.nvim, should ignore the `lfdiagram`
+filetype: >lua
+    require("beacon").setup({ ignore_filetypes = { "lfdiagram" } })
+<
+
 ==============================================================================
 7. SYNTAX HIGHLIGHTING                                              *lf-syntax*
 

@@ -170,7 +170,13 @@ local function on_event(method, params)
 end
 
 local function set_highlight()
-  vim.api.nvim_set_hl(0, HL, kitty.highlight(state.id))
+  local hl = kitty.highlight(state.id)
+  -- An explicit background, the same whether the window is focused or not
+  -- (NormalNC): otherwise every focus change redraws all the cells, which is
+  -- slow through tmux and over SSH.
+  local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+  hl.bg, hl.ctermbg = normal.bg, normal.ctermbg
+  vim.api.nvim_set_hl(0, HL, hl)
 end
 
 ---------------------------------------------------------------------------
