@@ -16,6 +16,12 @@ local M = {}
 M.UA_TAG = "lf.nvim-embedded"
 
 local FRAME_INTERVAL_MS = 50 -- at most ~20 images per second
+-- Inline images (over SSH) are paced to about this many bytes per ms, so tmux
+-- and the link keep up instead of dropping data.
+local STREAM_BYTES_PER_MS = 1000
+-- Inline images are sent once more when the picture has been still this long,
+-- in case the last one was cut short on the way.
+local SETTLE_MS = 1500
 local DEFAULT_CELL = { 8, 16 }
 
 -- Hide the page header: the window shows the diagram only.
@@ -50,8 +56,11 @@ local state = {
   id = nil, ---@type integer?  kitty image id
   grid = nil, ---@type { cols: integer, rows: integer, width: integer, height: integer }?
   frame = nil, ---@type string?  last screencast frame (base64 PNG)
+  sent = nil, ---@type string?  frame and grid last sent to the terminal
   drawn = 0, -- time of the last image update
+  cost = 0, -- bytes written for the last image update
   timer = nil, ---@type uv.uv_timer_t?
+  settle = nil, ---@type uv.uv_timer_t?
   pressed = nil, ---@type { count: integer, moved: boolean }?
   closing = false,
 }
@@ -89,34 +98,46 @@ end
 -- Image
 ---------------------------------------------------------------------------
 
-local function draw()
+---@param force? boolean send even if the terminal already has this frame
+local function draw(force)
   if not (state.frame and state.grid and valid_win()) then
     return
   end
+  local g = state.grid
+  local key = g.cols .. "x" .. g.rows .. ":" .. state.frame
+  if key == state.sent and not force then
+    return
+  end
+  state.sent = key
   state.drawn = vim.uv.now()
-  kitty.show(state.id, state.frame, state.grid.cols, state.grid.rows)
+  state.cost = kitty.show(state.id, state.frame, g.cols, g.rows) or 0
+  if state.cost > 4096 and not force then
+    state.settle = state.settle or vim.uv.new_timer()
+    state.settle:start(
+      SETTLE_MS,
+      0,
+      vim.schedule_wrap(function()
+        draw(true)
+      end)
+    )
+  end
 end
 
 local function schedule_draw()
-  local wait = FRAME_INTERVAL_MS - (vim.uv.now() - state.drawn)
+  local interval = math.max(FRAME_INTERVAL_MS, state.cost / STREAM_BYTES_PER_MS)
+  local wait = interval - (vim.uv.now() - state.drawn)
   if wait <= 0 then
     return draw()
   end
   state.timer = state.timer or vim.uv.new_timer()
   if not state.timer:is_active() then
-    state.timer:start(wait, 0, vim.schedule_wrap(draw))
-  end
-end
-
-local function on_event(method, params)
-  if method == "Page.screencastFrame" then
-    if state.chrome then
-      state.chrome:send("Page.screencastFrameAck", { sessionId = params.sessionId })
-    end
-    state.frame = params.data
-    schedule_draw()
-  elseif method == "Page.loadEventFired" then
-    state.ready = true
+    state.timer:start(
+      math.ceil(wait),
+      0,
+      vim.schedule_wrap(function()
+        draw()
+      end)
+    )
   end
 end
 
@@ -129,6 +150,22 @@ local function snapshot()
         schedule_draw()
       end
     end)
+  end
+end
+
+local function on_event(method, params)
+  if method == "Page.screencastFrame" then
+    if state.chrome then
+      state.chrome:send("Page.screencastFrameAck", { sessionId = params.sessionId })
+    end
+    -- frames of the half-loaded page (header, "Loading…") are not worth sending
+    if state.ready then
+      state.frame = params.data
+      schedule_draw()
+    end
+  elseif method == "Page.loadEventFired" then
+    state.ready = true
+    snapshot()
   end
 end
 
@@ -557,6 +594,7 @@ local function setup_autocmds()
       if state.chrome then
         state.chrome:kill()
       end
+      kitty.cleanup()
     end,
   })
 end
@@ -662,9 +700,13 @@ function M.hide()
     state.closing = false
   end
   state.win = nil
+  if state.settle then
+    state.settle:stop()
+  end
   if state.id then
     kitty.delete(state.id)
   end
+  state.sent = nil -- the terminal no longer has the image
 end
 
 --- Close the window and the browser.
@@ -676,6 +718,7 @@ function M.stop()
     state.chrome:close()
     state.chrome = nil
   end
+  kitty.cleanup()
   state.ready, state.frame, state.grid = false, nil, nil
 end
 

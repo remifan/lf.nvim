@@ -55,6 +55,10 @@ local defaults = {
     float = { width = 0.8, height = 0.8, border = "rounded", close_on_jump = true },
     -- Chrome/Chromium used to render the diagram inside Neovim (auto-detected).
     chrome = nil, ---@type string?
+    -- How images reach the terminal: "file" (temporary files, flicker-free;
+    -- the terminal must run on this machine), "stream" (inline data, works
+    -- over SSH) or "auto" (file unless in an SSH session).
+    transfer = "auto",
     -- Terminal cell size in pixels when the terminal does not report it.
     cell_size = nil, ---@type [integer, integer]?
     host = "127.0.0.1",
@@ -120,6 +124,9 @@ local function validate(o)
     return v == "browser" or v == "split" or v == "float"
   end, '"browser", "split" or "float"')
   vim.validate("diagram.float", o.diagram.float, "table")
+  vim.validate("diagram.transfer", o.diagram.transfer, function(v)
+    return v == "auto" or v == "file" or v == "stream"
+  end, '"auto", "file" or "stream"')
   vim.validate("keymaps", o.keymaps, { "table", "boolean" })
 end
 

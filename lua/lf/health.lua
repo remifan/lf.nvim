@@ -92,7 +92,13 @@ function M.check()
   local kitty_ok, terminal = require("lf.diagram.kitty").detect()
   if kitty_ok then
     local cw, ch = require("lf.diagram.kitty").cell_size()
-    h.ok(("Diagrams in Neovim: %s, cell %s"):format(terminal, cw and ("%dx%d px"):format(cw, ch) or "size unknown"))
+    h.ok(
+      ("Diagrams in Neovim: %s, cell %s, images sent as %s"):format(
+        terminal,
+        cw and ("%dx%d px"):format(cw, ch) or "size unknown",
+        require("lf.diagram.kitty").transfer() == "file" and "temporary files" or "inline data (SSH)"
+      )
+    )
     if not cw then
       h.info("The terminal does not report its cell size; set `diagram.cell_size` if clicks land off target")
     end

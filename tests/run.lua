@@ -340,7 +340,7 @@ test("kitty: placeholders and escape sequences", function()
   local data = string.rep("A", 9000)
   local seqs = kitty.encode(42, data, 10, 4)
   eq(#seqs, 3, "chunks")
-  assert(seqs[1]:find("^\027_Ga=T,U=1,f=100,q=2,i=42,c=10,r=4,m=1;"), seqs[1]:sub(1, 60))
+  assert(seqs[1]:find("^\027_Ga=T,U=1,f=100,i=42,c=10,r=4,q=2,m=1;"), seqs[1]:sub(1, 60))
   assert(seqs[2]:find("^\027_Gq=2,m=1;"), seqs[2]:sub(1, 20))
   assert(seqs[3]:find("^\027_Gq=2,m=0;A+\027\\$"), seqs[3]:sub(1, 20))
   local payload = table.concat(vim.tbl_map(function(s)
@@ -348,7 +348,85 @@ test("kitty: placeholders and escape sequences", function()
   end, seqs))
   eq(payload, data, "payload")
   eq(kitty.tmux_wrap("\027_Gx\027\\"), "\027Ptmux;\027\027_Gx\027\027\\\027\\", "tmux passthrough")
-  eq(kitty.highlight(0x123456), { fg = 0x123456, ctermfg = 0x56 })
+  eq(kitty.highlight(0x123456), { fg = 0x123456, ctermfg = 0x56, nocombine = true })
+end)
+
+test("kitty: frames swap without blanking; file transfer", function()
+  -- a fresh module that sees kitty outside tmux, with a fake attached UI
+  local env = {}
+  for _, k in ipairs({ "TMUX", "KITTY_WINDOW_ID", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY" }) do
+    env[k] = vim.env[k] or vim.NIL
+    vim.env[k] = nil
+  end
+  vim.env.KITTY_WINDOW_ID = "1"
+  local api = { uis = vim.api.nvim_list_uis, send = vim.api.nvim_ui_send }
+  local out = {}
+  vim.api.nvim_list_uis = function()
+    return { {} }
+  end
+  vim.api.nvim_ui_send = function(data)
+    out[#out + 1] = data
+  end
+  package.loaded["lf.diagram.kitty"] = nil
+  local kitty = require("lf.diagram.kitty")
+  local config = require("lf.config")
+  local ok, err = pcall(function()
+    assert(kitty.detect())
+    local function png(w, h)
+      local function u32(n)
+        return string.char(math.floor(n / 16777216) % 256, math.floor(n / 65536) % 256, math.floor(n / 256) % 256, n % 256)
+      end
+      return vim.base64.encode("\137PNG\r\n\26\n\0\0\0\13IHDR" .. u32(w) .. u32(h) .. string.rep("x", 40))
+    end
+    local function last()
+      return out[#out]
+    end
+    config.setup({ diagram = { transfer = "stream" } })
+    eq(kitty.transfer(), "stream")
+    local a = png(100, 50)
+    kitty.show(7, a, 10, 4)
+    assert(last():find("^\027_Ga=T,U=1,f=100,i=7,c=10,r=4,q=2,m=0;"), last())
+    kitty.show(7, a, 10, 4)
+    assert(last():find("^\027_Ga=f,i=7,f=100,z=1,q=2,m=0;"), "new frame: " .. last())
+    assert(last():find("\027_Ga=a,i=7,s=1,c=2,q=2\027\\$"), "flip to frame 2")
+    kitty.show(7, a, 10, 4)
+    assert(last():find("^\027_Ga=f,i=7,r=1,f=100,x=0,y=0,X=1,q=2,m=0;"), "redraw frame 1: " .. last())
+    assert(last():find("c=1,q=2\027\\$"), "flip to frame 1")
+    local big = vim.base64.encode(vim.base64.decode(png(100, 50)) .. string.rep("y", 9000))
+    kitty.show(7, big, 10, 4)
+    local chunks = vim.split(last(), "\027\\", { plain = true })
+    assert(chunks[1]:find("^\027_Ga=f,i=7,r=2,"), chunks[1]:sub(1, 40))
+    assert(chunks[2]:find("^\027_Ga=f,r=2,q=2,m=1;"), "every chunk of frame data says a=f: " .. chunks[2]:sub(1, 30))
+    kitty.show(7, png(120, 50), 10, 4)
+    assert(last():find("^\027_Ga=T,"), "new pixel size: new image")
+    kitty.show(7, png(120, 50), 12, 4)
+    assert(last():find("^\027_Ga=T,"), "new cell size: new image")
+    kitty.delete(7)
+    kitty.show(7, png(120, 50), 12, 4)
+    assert(last():find("^\027_Ga=T,"), "after delete: new image")
+
+    config.setup({ diagram = { transfer = "auto" } })
+    eq(kitty.transfer(), "file", "local terminal")
+    vim.env.SSH_CONNECTION = "1.2.3.4 1 5.6.7.8 22"
+    eq(kitty.transfer(), "stream", "over SSH")
+    vim.env.SSH_CONNECTION = nil
+    kitty.delete(7)
+    kitty.show(7, a, 10, 4)
+    local path = vim.base64.decode(last():match("^\027_Ga=T,U=1,f=100,i=7,c=10,r=4,t=t,q=2;(.-)\027\\$"))
+    assert(path:find("tty%-graphics%-protocol"), path)
+    local f = assert(io.open(path, "rb"))
+    eq(f:read("*a"), vim.base64.decode(a), "file holds the PNG")
+    f:close()
+    kitty.cleanup()
+    eq(vim.uv.fs_stat(path), nil, "cleanup removes unread frames")
+  end)
+  vim.api.nvim_list_uis, vim.api.nvim_ui_send = api.uis, api.send
+  for k, v in pairs(env) do
+    vim.env[k] = v ~= vim.NIL and v or nil
+  end
+  package.loaded["lf.diagram.kitty"] = nil
+  config.setup({})
+  assert(ok, err)
 end)
 
 test("config: diagram.display is validated; :LFDiagram completes displays", function()

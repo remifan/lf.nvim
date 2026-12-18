@@ -65,7 +65,7 @@ local function tmux(args)
   return ok and res.code == 0 and vim.trim(res.stdout or "") or nil
 end
 
-local detected ---@type { ok: boolean, terminal?: string, reason?: string }?
+local detected ---@type { ok: boolean, name?: string, terminal?: string, reason?: string }?
 
 --- Whether the terminal can show images through Unicode placeholders
 --- (kitty ≥ 0.28, Ghostty), directly or through tmux.
@@ -94,10 +94,10 @@ function M.detect()
     if pass ~= "on" and pass ~= "all" then
       detected = { ok = false, reason = "tmux needs `set -g allow-passthrough on`" }
     else
-      detected = { ok = true, terminal = name .. " (through tmux)" }
+      detected = { ok = true, name = name, terminal = name .. " (through tmux)" }
     end
   else
-    detected = { ok = true, terminal = name }
+    detected = { ok = true, name = name, terminal = name }
   end
   return detected.ok, detected.reason or detected.terminal
 end
@@ -148,9 +148,10 @@ end
 
 --- Write raw escape sequences to the terminal(s) of the attached UIs.
 ---@param seqs string[]
+---@return integer bytes
 local function send(seqs)
   if #vim.api.nvim_list_uis() == 0 then
-    return
+    return 0
   end
   if vim.env.TMUX then
     seqs = vim.tbl_map(M.tmux_wrap, seqs)
@@ -161,37 +162,174 @@ local function send(seqs)
   else
     vim.fn.chansend(vim.v.stderr, data)
   end
+  return #data
 end
 
 local CHUNK = 4096
 
---- Escape sequences that transmit a PNG (base64) as image `id` and place it
---- virtually over `cols`×`rows` cells, replacing the previous image with that id.
+--- Escape sequences carrying a graphics command with `keys` and an inline PNG
+--- (base64), split into chunks; `more_keys` go into every further chunk.
+---@param keys string
+---@param png_b64 string
+---@param more_keys? string
+---@return string[]
+local function inline(keys, png_b64, more_keys)
+  local seqs = {}
+  local n = #png_b64
+  local cont = more_keys and (more_keys .. ",") or ""
+  for i = 1, math.max(n, 1), CHUNK do
+    local more = (i + CHUNK <= n) and 1 or 0
+    local k = i == 1 and ("%s,q=2,m=%d"):format(keys, more) or ("%sq=2,m=%d"):format(cont, more)
+    seqs[#seqs + 1] = "\027_G" .. k .. ";" .. png_b64:sub(i, i + CHUNK - 1) .. "\027\\"
+  end
+  return seqs
+end
+
+--- Escape sequences that transmit a PNG (base64) inline as image `id` and
+--- place it virtually over `cols`×`rows` cells, replacing the previous image
+--- with that id.
 ---@param id integer
 ---@param png_b64 string
 ---@param cols integer
 ---@param rows integer
 ---@return string[]
 function M.encode(id, png_b64, cols, rows)
-  local seqs = {}
-  local n = #png_b64
-  for i = 1, math.max(n, 1), CHUNK do
-    local more = (i + CHUNK <= n) and 1 or 0
-    local keys = i == 1 and ("a=T,U=1,f=100,q=2,i=%d,c=%d,r=%d,m=%d"):format(id, cols, rows, more)
-      or ("q=2,m=%d"):format(more)
-    seqs[#seqs + 1] = "\027_G" .. keys .. ";" .. png_b64:sub(i, i + CHUNK - 1) .. "\027\\"
-  end
-  return seqs
+  return inline(("a=T,U=1,f=100,i=%d,c=%d,r=%d"):format(id, cols, rows), png_b64)
 end
 
+---------------------------------------------------------------------------
+-- Transfer: temporary files when the terminal runs on this machine (one tiny
+-- escape sequence per frame), inline data otherwise (e.g. over SSH).
+---------------------------------------------------------------------------
+
+local SLOTS = 4 -- frames in flight; the terminal deletes each file once read
+local slot = 0
+local file_dir ---@type string|false?
+
+--- Directory for frame files: memory-backed /dev/shm if available. The
+--- terminal only accepts temporary files from such directories.
+local function frame_dir()
+  if file_dir == nil then
+    file_dir = false
+    for _, dir in ipairs({ "/dev/shm", vim.uv.os_tmpdir(), "/tmp" }) do
+      if dir and vim.uv.fs_access(dir, "W") then
+        file_dir = dir
+        break
+      end
+    end
+  end
+  return file_dir
+end
+
+local function frame_path(n)
+  -- the name must contain "tty-graphics-protocol" for the terminal to delete it
+  return ("%s/lf-nvim-tty-graphics-protocol-%d-%d.png"):format(frame_dir(), vim.fn.getpid(), n)
+end
+
+--- How frames reach the terminal: "file" or "stream" (`diagram.transfer`;
+--- "auto" streams over SSH, where the terminal cannot see our files).
+---@return "file"|"stream"
+function M.transfer()
+  local mode = require("lf.config").diagram.transfer or "auto"
+  if mode == "auto" then
+    local ssh = vim.env.SSH_CONNECTION or vim.env.SSH_CLIENT or vim.env.SSH_TTY
+    mode = (ssh or not frame_dir()) and "stream" or "file"
+  end
+  return mode == "file" and frame_dir() and "file" or "stream"
+end
+
+--- Escape sequences for a graphics command with `keys` carrying a PNG, as a
+--- temporary file or inline depending on |M.transfer()|.
+---@param keys string
+---@param png_b64 string
+---@param more_keys? string keys repeated in every chunk of inline data
+---@return string[]
+local function transmit(keys, png_b64, more_keys)
+  if M.transfer() == "file" then
+    slot = slot % SLOTS + 1
+    local path = frame_path(slot)
+    local f = io.open(path, "wb")
+    if f then
+      f:write(vim.base64.decode(png_b64))
+      f:close()
+      return { ("\027_G%s,t=t,q=2;%s\027\\"):format(keys, vim.base64.encode(path)) }
+    end
+  end
+  return inline(keys, png_b64, more_keys)
+end
+
+--- Pixel size of a PNG (base64) from its IHDR chunk.
+---@param png_b64 string
+---@return integer? width, integer? height
+local function png_size(png_b64)
+  local ok, head = pcall(vim.base64.decode, png_b64:sub(1, 32))
+  if not ok or #head < 24 or head:sub(2, 4) ~= "PNG" then
+    return
+  end
+  local function u32(i)
+    local a, b, c, d = head:byte(i, i + 3)
+    return ((a * 256 + b) * 256 + c) * 256 + d
+  end
+  return u32(17), u32(21)
+end
+
+-- Images shown so far, by id: their placement and which animation frame is
+-- on screen. kitty keeps two frames per image and swaps them, so the old
+-- picture stays up until the new one has fully arrived — no flicker, and a
+-- frame cut short on the way (tmux drops output to slow clients) is never
+-- shown. Other terminals get the whole image replaced each time.
+local images = {} ---@type table<integer, { cols: integer, rows: integer, w: integer, h: integer, frames: integer, current: integer }>
+
 --- Show a PNG (base64) as image `id` over `cols`×`rows` placeholder cells.
+---@param id integer
+---@param png_b64 string
+---@param cols integer
+---@param rows integer
+---@return integer bytes written to the terminal
 function M.show(id, png_b64, cols, rows)
-  send(M.encode(id, png_b64, cols, rows))
+  if #vim.api.nvim_list_uis() == 0 then
+    return 0
+  end
+  local w, h = png_size(png_b64)
+  local img = images[id]
+  local seqs
+  if
+    img
+    and detected
+    and detected.name == "kitty"
+    and img.cols == cols
+    and img.rows == rows
+    and img.w == w
+    and img.h == h
+  then
+    -- draw into the frame not on screen, then flip to it
+    local target = img.current == 1 and 2 or 1
+    local new = target > img.frames
+    local keys = new and ("a=f,i=%d,f=100,z=1"):format(id) or ("a=f,i=%d,r=%d,f=100,x=0,y=0,X=1"):format(id, target)
+    -- kitty treats chunks without a=f as a plain transmission: the frame would be lost
+    seqs = transmit(keys, png_b64, new and "a=f" or ("a=f,r=%d"):format(target))
+    seqs[#seqs + 1] = ("\027_Ga=a,i=%d,s=1,c=%d,q=2\027\\"):format(id, target)
+    img.frames, img.current = math.max(img.frames, target), target
+  else
+    seqs = transmit(("a=T,U=1,f=100,i=%d,c=%d,r=%d"):format(id, cols, rows), png_b64)
+    images[id] = { cols = cols, rows = rows, w = w, h = h, frames = 1, current = 1 }
+  end
+  return send(seqs)
+end
+
+--- Remove frame files the terminal has not picked up.
+function M.cleanup()
+  if frame_dir() then
+    for n = 1, SLOTS do
+      os.remove(frame_path(n))
+    end
+  end
 end
 
 --- Free image `id` in the terminal.
 ---@param id integer
 function M.delete(id)
+  images[id] = nil
   send({ ("\027_Ga=d,d=I,q=2,i=%d\027\\"):format(id) })
 end
 
@@ -199,7 +337,9 @@ end
 ---@param id integer
 ---@return vim.api.keyset.highlight
 function M.highlight(id)
-  return { fg = id, ctermfg = id % 256 }
+  -- nocombine: other highlights on these cells (the cursor line, a plugin
+  -- underlining the "word" under the cursor, ...) must not draw over the image
+  return { fg = id, ctermfg = id % 256, nocombine = true }
 end
 
 --- A fresh image id: 24-bit with true colours, else 8-bit (the 256-colour index).

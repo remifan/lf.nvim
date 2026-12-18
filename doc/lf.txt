@@ -76,6 +76,7 @@ Defaults:
         float = { width = 0.8, height = 0.8, border = "rounded",
                   close_on_jump = true },
         chrome = nil,               -- Chrome/Chromium binary (auto-detected)
+        transfer = "auto",          -- images as "file" or "stream" (SSH)
         cell_size = nil,            -- { w, h } pixels, if not reported
         host = "127.0.0.1",
         port = 8765,                -- 0 picks a free port
@@ -257,6 +258,12 @@ cursor is the pointer, it hovers what it is on):
 The window's buffer has the filetype `lfdiagram`. Clicks are mapped to the
 page using the terminal's cell size; if the terminal does not report it (see
 |:checkhealth|), set `diagram.cell_size = { width, height }` in pixels.
+
+Images reach the terminal as temporary files when it runs on the same machine
+(fast), or inline through the terminal stream in an SSH session
+(`diagram.transfer = "auto"`; force with `"file"` or `"stream"`). In kitty a
+new picture replaces the old one only once it has fully arrived, so a slow
+link makes updates lag but never blank or flicker.
 
 ==============================================================================
 7. SYNTAX HIGHLIGHTING                                              *lf-syntax*
