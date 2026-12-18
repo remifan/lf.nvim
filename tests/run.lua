@@ -320,6 +320,157 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   eq(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}), 0, "flash cleared")
 end)
 
+---------------------------------------------------------------------------
+-- Diagrams inside Neovim (kitty graphics + headless Chrome)
+---------------------------------------------------------------------------
+
+test("kitty: placeholders and escape sequences", function()
+  local kitty = require("lf.diagram.kitty")
+  local lines = kitty.placeholder_lines(3, 5)
+  eq(#lines, 3, "rows")
+  local row_marks = { 0x305, 0x30D, 0x30E }
+  for r, line in ipairs(lines) do
+    eq(vim.fn.strdisplaywidth(line), 5, "cells in row " .. r)
+    local cps = vim.fn.str2list(line)
+    eq({ cps[1], cps[2], cps[3] }, { 0x10EEEE, row_marks[r], 0x305 }, "row/column diacritics of row " .. r)
+    eq(#cps, 3 + 4, "codepoints of row " .. r)
+  end
+  eq(#kitty.placeholder_lines(400, 2), kitty.MAX_ROWS, "rows are capped")
+
+  local data = string.rep("A", 9000)
+  local seqs = kitty.encode(42, data, 10, 4)
+  eq(#seqs, 3, "chunks")
+  assert(seqs[1]:find("^\027_Ga=T,U=1,f=100,q=2,i=42,c=10,r=4,m=1;"), seqs[1]:sub(1, 60))
+  assert(seqs[2]:find("^\027_Gq=2,m=1;"), seqs[2]:sub(1, 20))
+  assert(seqs[3]:find("^\027_Gq=2,m=0;A+\027\\$"), seqs[3]:sub(1, 20))
+  local payload = table.concat(vim.tbl_map(function(s)
+    return s:match(";(.*)\027\\$")
+  end, seqs))
+  eq(payload, data, "payload")
+  eq(kitty.tmux_wrap("\027_Gx\027\\"), "\027Ptmux;\027\027_Gx\027\027\\\027\\", "tmux passthrough")
+  eq(kitty.highlight(0x123456), { fg = 0x123456, ctermfg = 0x56 })
+end)
+
+test("config: diagram.display is validated; :LFDiagram completes displays", function()
+  local config = require("lf.config")
+  config.setup({ diagram = { display = "window" } })
+  eq(config.diagram.display, "browser", "invalid display rejected")
+  config.setup({ diagram = { display = "float" } })
+  eq(config.diagram.display, "float")
+  config.setup({})
+  eq(vim.fn.getcompletion("LFDiagram ", "cmdline"), { "browser", "split", "float" })
+end)
+
+local chrome_bin = require("lf.diagram.chrome").find()
+test("view: a page in headless Chrome is shown and clickable in a split/float", function()
+  if not chrome_bin or vim.env.LF_TEST_CHROME == "0" then
+    print("     (skipped: no Chrome)")
+    return
+  end
+  local kitty = require("lf.diagram.kitty")
+  local view = require("lf.diagram.view")
+  local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete }
+  local shown = {}
+  kitty.detect = function()
+    return true, "test"
+  end
+  kitty.cell_size = function()
+    return 10, 20
+  end
+  kitty.show = function(id, data, cols, rows)
+    shown[#shown + 1] = { id = id, bytes = #data, cols = cols, rows = rows }
+  end
+  kitty.delete = function() end
+
+  -- A page that reports mouse events and its user agent over the WebSocket.
+  local dir = tmp .. "/page"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({
+    "<html><body style='margin:0;background:#3a6'><div id='header' style='height:45px'>x</div><script>",
+    "const ws = new WebSocket('ws://' + location.host + '/ws');",
+    "const send = (o) => ws.readyState === 1 ? ws.send(JSON.stringify(o)) : ws.addEventListener('open', () => ws.send(JSON.stringify(o)));",
+    "const header = () => getComputedStyle(document.getElementById('header')).display;",
+    "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight }));",
+    "for (const t of ['mousedown', 'mouseup', 'wheel']) addEventListener(t, (e) => send({ type: t, x: e.clientX, y: e.clientY, dy: e.deltaY }));",
+    "</script></body></html>",
+  }, dir .. "/index.html")
+  local events, agents = {}, {}
+  local srv = assert(require("lf.diagram.server").start({
+    host = "127.0.0.1",
+    port = 0,
+    root = dir,
+    on_open = function(conn)
+      agents[#agents + 1] = conn.headers["user-agent"]
+    end,
+    on_message = function(_, text)
+      events[#events + 1] = vim.json.decode(text)
+    end,
+  }))
+  local url = ("http://127.0.0.1:%d/"):format(srv.port)
+  open(fixtures .. "/Hello.lf")
+  local code_win = vim.api.nvim_get_current_win()
+
+  local err = false
+  view.show("split", url, function(e)
+    err = e
+  end)
+  assert(view.is_visible(), "split opened")
+  eq(vim.api.nvim_get_current_win(), code_win, "focus stays in the code window")
+  vim.wait(20000, function()
+    return err ~= false and #events > 0 and #shown > 0
+  end, 50)
+  eq(err, nil, "browser started")
+  local win = view.window()
+  local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
+  eq(events[1], { load = true, header = "none", w = cols * 10, h = rows * 20 }, "page sized to the window, header hidden")
+  assert(agents[1]:find(view.UA_TAG, 1, true), "user agent tagged: " .. tostring(agents[1]))
+  eq({ shown[#shown].cols, shown[#shown].rows }, { cols, rows }, "image covers the window")
+  local buf = vim.api.nvim_win_get_buf(win)
+  eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
+  eq(vim.bo[buf].filetype, "lfdiagram")
+
+  -- <CR> clicks the cell under the cursor (at its centre, in page pixels).
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { 3, 0 })
+  vim.cmd("normal! 0" .. "4l")
+  events = {}
+  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+  vim.wait(5000, function()
+    return #events >= 2
+  end, 50)
+  eq(events[1], { type = "mousedown", x = 45, y = 50 }, "press at the centre of cell (2, 4)")
+  eq(events[2].type, "mouseup")
+  events = {}
+  vim.api.nvim_feedkeys("+", "x", false)
+  vim.wait(5000, function()
+    return #events >= 1
+  end, 50)
+  eq({ events[1].type, events[1].dy < 0 }, { "wheel", true }, "+ zooms in (wheel up)")
+
+  -- Hide and show again (the page stays loaded), then as a float.
+  vim.api.nvim_feedkeys("q", "x", false)
+  assert(not view.is_visible() and view.is_running(), "hidden, browser kept")
+  view.show("float", url)
+  assert(view.is_visible() and view.is_current(), "float focused")
+  eq(vim.api.nvim_win_get_config(view.window()).relative, "editor")
+  local n = #shown
+  vim.wait(5000, function()
+    return #shown > n
+  end, 50)
+  assert(#shown > n, "float redrawn")
+  view.focus_code()
+  eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
+  view.stop()
+  assert(not view.is_visible(), "closed")
+  vim.wait(5000, function()
+    return not view.is_running()
+  end, 50)
+  srv:close()
+  for k, v in pairs(real) do
+    kitty[k] = v
+  end
+end)
+
 test("health check runs", function()
   vim.cmd("checkhealth lf")
   local text

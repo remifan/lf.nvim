@@ -88,12 +88,19 @@ function M.register()
   local D = function()
     return require("lf.diagram")
   end
-  cmd("LFDiagram", function()
-    D().open()
-  end, { desc = "Open the interactive diagram" })
-  cmd("LFDiagramOpen", function()
-    D().open()
-  end, { desc = "Open the interactive diagram" })
+  local display_opts = {
+    nargs = "?",
+    complete = function()
+      return { "browser", "split", "float" }
+    end,
+    desc = "Open the interactive diagram ([browser|split|float])",
+  }
+  cmd("LFDiagram", function(o)
+    D().open(o.args)
+  end, display_opts)
+  cmd("LFDiagramOpen", function(o)
+    D().open(o.args)
+  end, display_opts)
   cmd("LFDiagramClose", function()
     D().close()
   end, { desc = "Stop the diagram viewer" })

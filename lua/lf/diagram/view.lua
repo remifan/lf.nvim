@@ -1,0 +1,727 @@
+---@mod lf.diagram.view The diagram inside Neovim (split or float)
+---
+--- A headless Chrome renders the regular viewer page (one more viewer tab for
+--- lf.diagram); its screencast frames are shown in a window with the kitty
+--- graphics protocol, and mouse/keyboard input in that window is replayed as
+--- browser input events. Clicking an element therefore behaves exactly as in
+--- the browser (selection, jump to code, expand/collapse, sidebar).
+
+local config = require("lf.config")
+local kitty = require("lf.diagram.kitty")
+local util = require("lf.util")
+
+local M = {}
+
+--- Appended to the browser's user agent so lf.diagram can recognise the tab.
+M.UA_TAG = "lf.nvim-embedded"
+
+local FRAME_INTERVAL_MS = 50 -- at most ~20 images per second
+local DEFAULT_CELL = { 8, 16 }
+
+-- Hide the page header: the window shows the diagram only.
+local INJECT = [[
+document.addEventListener('DOMContentLoaded', () => {
+  const style = document.createElement('style');
+  style.textContent = '#header{display:none!important}#diagram-container{height:100vh!important}';
+  document.head.appendChild(style);
+});
+]]
+
+local KEYS = {
+  { "<CR>", "click the element under the cursor" },
+  { "<Tab>", "next element" },
+  { "<S-Tab>", "previous element" },
+  { "+ / -", "zoom in / out at the cursor" },
+  { "H J K L", "pan" },
+  { "=", "fit the diagram to the window" },
+  { "r", "reload the diagram" },
+  { "q", "close the window" },
+  { "mouse", "click, double-click, drag to pan, wheel to zoom" },
+}
+
+local state = {
+  chrome = nil, ---@type lf.Chrome?
+  ready = false, -- page loaded
+  url = nil, ---@type string?
+  buf = nil, ---@type integer?
+  win = nil, ---@type integer?
+  mode = nil, ---@type "split"|"float"|nil
+  origin = nil, ---@type integer?  window the view was opened from
+  id = nil, ---@type integer?  kitty image id
+  grid = nil, ---@type { cols: integer, rows: integer, width: integer, height: integer }?
+  frame = nil, ---@type string?  last screencast frame (base64 PNG)
+  drawn = 0, -- time of the last image update
+  timer = nil, ---@type uv.uv_timer_t?
+  pressed = nil, ---@type { count: integer, moved: boolean }?
+  closing = false,
+}
+
+local augroup = vim.api.nvim_create_augroup("lf.diagram.view", { clear = true })
+local HL = "LfDiagramImage"
+
+local function valid_win()
+  return state.win ~= nil and vim.api.nvim_win_is_valid(state.win)
+end
+
+function M.is_visible()
+  return valid_win()
+end
+
+function M.is_running()
+  return state.chrome ~= nil
+end
+
+---@return integer? win
+function M.window()
+  return valid_win() and state.win or nil
+end
+
+function M.mode()
+  return state.mode
+end
+
+--- Whether the current window is the diagram view.
+function M.is_current()
+  return valid_win() and vim.api.nvim_get_current_win() == state.win
+end
+
+---------------------------------------------------------------------------
+-- Image
+---------------------------------------------------------------------------
+
+local function draw()
+  if not (state.frame and state.grid and valid_win()) then
+    return
+  end
+  state.drawn = vim.uv.now()
+  kitty.show(state.id, state.frame, state.grid.cols, state.grid.rows)
+end
+
+local function schedule_draw()
+  local wait = FRAME_INTERVAL_MS - (vim.uv.now() - state.drawn)
+  if wait <= 0 then
+    return draw()
+  end
+  state.timer = state.timer or vim.uv.new_timer()
+  if not state.timer:is_active() then
+    state.timer:start(wait, 0, vim.schedule_wrap(draw))
+  end
+end
+
+local function on_event(method, params)
+  if method == "Page.screencastFrame" then
+    if state.chrome then
+      state.chrome:send("Page.screencastFrameAck", { sessionId = params.sessionId })
+    end
+    state.frame = params.data
+    schedule_draw()
+  elseif method == "Page.loadEventFired" then
+    state.ready = true
+  end
+end
+
+--- Grab the current page immediately (screencast only sends frames on changes).
+local function snapshot()
+  if state.chrome and state.ready then
+    state.chrome:send("Page.captureScreenshot", { format = "png" }, function(_, res)
+      if res and res.data then
+        state.frame = res.data
+        schedule_draw()
+      end
+    end)
+  end
+end
+
+local function set_highlight()
+  vim.api.nvim_set_hl(0, HL, kitty.highlight(state.id))
+end
+
+---------------------------------------------------------------------------
+-- Layout
+---------------------------------------------------------------------------
+
+local function cell_size()
+  local w, h = kitty.cell_size()
+  if w and h and w > 0 and h > 0 then
+    return w, h
+  end
+  local c = config.diagram.cell_size or DEFAULT_CELL
+  return c[1], c[2]
+end
+
+local ns = vim.api.nvim_create_namespace("lf.diagram.view")
+
+--- Fit the placeholders and the page to the window size.
+---@param force? boolean
+local function layout(force)
+  if not valid_win() then
+    return
+  end
+  local cols = vim.api.nvim_win_get_width(state.win)
+  local rows = math.min(vim.api.nvim_win_get_height(state.win), kitty.MAX_ROWS)
+  local g = state.grid
+  if not force and g and g.cols == cols and g.rows == rows then
+    return
+  end
+  local cw, ch = cell_size()
+  state.grid = { cols = cols, rows = rows, width = cols * cw, height = rows * ch }
+  local buf = state.buf
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, kitty.placeholder_lines(rows, cols))
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_row = rows, hl_group = HL, hl_eol = false, priority = 10000 })
+  vim.api.nvim_win_call(state.win, function()
+    vim.fn.winrestview({ topline = 1, leftcol = 0 })
+  end)
+  if state.chrome then
+    state.chrome:resize({ width = state.grid.width, height = state.grid.height })
+  end
+  draw() -- the old frame, scaled, until the page repaints
+end
+
+local function float_config()
+  local f = config.diagram.float or {}
+  local lines = vim.o.lines - vim.o.cmdheight - 1
+  local width = math.max(20, math.floor(vim.o.columns * (f.width or 0.8)))
+  local height = math.max(5, math.floor(lines * (f.height or 0.8)))
+  local border = f.border or "rounded"
+  local pad = border == "none" and 0 or 2
+  return {
+    relative = "editor",
+    width = math.min(width, vim.o.columns - pad),
+    height = math.min(height, lines - pad),
+    col = math.floor((vim.o.columns - width - pad) / 2),
+    row = math.floor((lines - height - pad) / 2),
+    border = border,
+    title = " Lingua Franca diagram ",
+    title_pos = "center",
+    footer = border ~= "none" and " g? help " or nil,
+    footer_pos = border ~= "none" and "right" or nil,
+    style = "minimal",
+  }
+end
+
+local WIN_OPTS = {
+  number = false,
+  relativenumber = false,
+  signcolumn = "no",
+  foldcolumn = "0",
+  statuscolumn = "",
+  colorcolumn = "",
+  cursorline = false,
+  cursorcolumn = false,
+  list = false,
+  wrap = false,
+  spell = false,
+  scrolloff = 0,
+  sidescrolloff = 0,
+  winfixbuf = true,
+  winhighlight = "NormalFloat:Normal",
+}
+
+local function create_buffer()
+  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+    return state.buf
+  end
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].undolevels = -1
+  vim.bo[buf].filetype = "lfdiagram"
+  pcall(vim.api.nvim_buf_set_name, buf, "lf://diagram")
+  state.buf = buf
+  M._set_keymaps(buf)
+  return buf
+end
+
+---------------------------------------------------------------------------
+-- Input
+---------------------------------------------------------------------------
+
+--- Page coordinates of the centre of a window cell (0-based).
+local function to_page(row, col)
+  local g = state.grid
+  return (col + 0.5) * g.width / g.cols, (row + 0.5) * g.height / g.rows
+end
+
+local function cursor_cell()
+  return vim.fn.winline() - 1, vim.fn.wincol() - 1
+end
+
+---@return integer? row, integer? col  0-based cell under the mouse, if in the view
+local function mouse_cell()
+  local p = vim.fn.getmousepos()
+  if p.winid ~= state.win or p.winrow < 1 then
+    return
+  end
+  local row, col = p.winrow - 1, p.wincol - 1
+  local cfg = vim.api.nvim_win_get_config(state.win)
+  if cfg.relative ~= "" and cfg.border and cfg.border ~= "none" and not vim.tbl_isempty(cfg.border) then
+    row, col = row - 1, col - 1 -- getmousepos() counts the border of floats
+  end
+  if row < 0 or col < 0 or row >= state.grid.rows or col >= state.grid.cols then
+    return
+  end
+  return row, col
+end
+
+local function mouse_event(kind, row, col, extra)
+  if not (state.chrome and state.ready and state.grid) then
+    return
+  end
+  local x, y = to_page(row, col)
+  state.chrome:send("Input.dispatchMouseEvent", vim.tbl_extend("force", { type = kind, x = x, y = y }, extra or {}))
+end
+
+local function press(row, col, count)
+  state.pressed = { count = count, moved = false, row = row, col = col }
+  mouse_event("mouseMoved", row, col)
+  mouse_event("mousePressed", row, col, { button = "left", buttons = 1, clickCount = count })
+end
+
+local function release(row, col)
+  local p = state.pressed
+  state.pressed = nil
+  mouse_event("mouseReleased", row, col, { button = "left", buttons = 0, clickCount = p and p.count or 1 })
+end
+
+local function click(row, col)
+  press(row, col, 1)
+  release(row, col)
+end
+
+local function wheel(row, col, dy, dx, alt)
+  mouse_event("mouseWheel", row, col, { deltaX = dx or 0, deltaY = dy, modifiers = alt and 1 or 0 })
+end
+
+--- Evaluate JavaScript in the page; `cb` gets the value.
+local function evaluate(expr, cb)
+  if not (state.chrome and state.ready) then
+    return
+  end
+  state.chrome:send("Runtime.evaluate", { expression = expr, returnByValue = true }, function(_, res)
+    cb(res and res.result and res.result.value)
+  end)
+end
+
+--- Pan by a fraction of the window (Alt+wheel scrolls the Sprotty viewport,
+--- in diagram units, so divide by the zoom level).
+local function pan(fx, fy)
+  evaluate(
+    [[(() => { const g = document.querySelector('#diagram-container svg > g');
+      const m = /scale\(([-\d.e]+)/.exec(g && g.getAttribute('transform') || ''); return m ? +m[1] : 1; })()]],
+    function(zoom)
+      zoom = (type(zoom) == "number" and zoom > 0) and zoom or 1
+      local g = state.grid
+      local row, col = math.floor(g.rows / 2), math.floor(g.cols / 2)
+      wheel(row, col, fy * g.height / 4 / zoom, fx * g.width / 4 / zoom, true)
+    end
+  )
+end
+
+--- Visible diagram nodes in reading order, as window cells.
+local NODES_JS = [[
+(() => {
+  const out = [];
+  for (const g of document.querySelectorAll('#diagram-container svg g[id^="diagram-container_"]')) {
+    const id = g.id.slice('diagram-container_'.length);
+    const last = id.split('$').pop();
+    if (!/^N/.test(last) || id.split('$N').length < 3) continue;
+    const r = g.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2 || r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight) continue;
+    out.push([r.left, r.top, r.width, r.height]);
+  }
+  return out;
+})()]]
+
+--- Move the cursor to the next/previous diagram node.
+---@param dir 1|-1
+local function cycle(dir)
+  evaluate(NODES_JS, function(rects)
+    if type(rects) ~= "table" or #rects == 0 or not M.is_current() then
+      return
+    end
+    local g = state.grid
+    local cells, seen = {}, {}
+    for _, r in ipairs(rects) do
+      -- top-left area of the node: its title, outside nested children
+      local x, y = r[1] + math.min(r[3] / 2, 40), r[2] + math.min(r[4] / 2, 12)
+      local row = math.max(0, math.min(g.rows - 1, math.floor(y * g.rows / g.height)))
+      local col = math.max(0, math.min(g.cols - 1, math.floor(x * g.cols / g.width)))
+      local key = row * 100000 + col
+      if not seen[key] then
+        seen[key] = true
+        cells[#cells + 1] = { row, col, key }
+      end
+    end
+    table.sort(cells, function(a, b)
+      return a[3] < b[3]
+    end)
+    local cr, cc = cursor_cell()
+    local cur = cr * 100000 + cc
+    local target = cells[dir > 0 and 1 or #cells]
+    for i = (dir > 0 and 1 or #cells), (dir > 0 and #cells or 1), dir do
+      if (dir > 0 and cells[i][3] > cur) or (dir < 0 and cells[i][3] < cur) then
+        target = cells[i]
+        break
+      end
+    end
+    vim.api.nvim_win_set_cursor(state.win, { target[1] + 1, 0 })
+    vim.cmd("normal! 0" .. (target[2] > 0 and (target[2] .. "l") or ""))
+  end)
+end
+
+--- Send a Sprotty action to the page (through the viewer WebSocket).
+local function page_action(action)
+  require("lf.diagram").send_to_embedded(action)
+end
+
+function M._set_keymaps(buf)
+  local function map(lhs, fn, opts)
+    vim.keymap.set("n", lhs, fn, vim.tbl_extend("force", { buffer = buf, nowait = true, silent = true }, opts or {}))
+  end
+  local function at_cursor(fn)
+    return function()
+      if M.is_current() then
+        fn(cursor_cell())
+      end
+    end
+  end
+
+  -- Keyboard: the cursor is the pointer.
+  map("<CR>", at_cursor(click))
+  map("<Tab>", function()
+    cycle(1)
+  end)
+  map("<S-Tab>", function()
+    cycle(-1)
+  end)
+  map(
+    "+",
+    at_cursor(function(r, c)
+      wheel(r, c, -60)
+    end)
+  )
+  map(
+    "-",
+    at_cursor(function(r, c)
+      wheel(r, c, 60)
+    end)
+  )
+  map("H", function()
+    pan(-1, 0)
+  end)
+  map("L", function()
+    pan(1, 0)
+  end)
+  map("K", function()
+    pan(0, -1)
+  end)
+  map("J", function()
+    pan(0, 1)
+  end)
+  map("=", function()
+    -- "$root" is KLighD's top node (empty ids would fit the selection only)
+    page_action({ kind = "fit", elementIds = { "$root" }, animate = true, padding = 20 })
+  end)
+  map("r", function()
+    page_action({ kind = "lf/refresh" })
+  end)
+  map("q", M.hide)
+  map("<Esc>", function()
+    if state.mode == "float" then
+      M.hide()
+    end
+  end)
+  map("g?", function()
+    local lines = { "Lingua Franca diagram" }
+    for _, k in ipairs(KEYS) do
+      lines[#lines + 1] = ("  %-8s %s"):format(k[1], k[2])
+    end
+    util.notify(table.concat(lines, "\n"))
+  end)
+end
+
+local on_key_ns = vim.api.nvim_create_namespace("lf.diagram.view.mouse")
+local MOUSE ---@type table<string, string>
+
+--- Mouse events over the view (whichever window is current) are replayed in
+--- the page. Clicks still reach Neovim (focus, cursor); drags, wheel and
+--- double-clicks are consumed so they don't select or scroll in the buffer.
+---@param key string
+---@param typed string
+local function on_key(key, typed)
+  if not MOUSE then
+    MOUSE = {}
+    for k, v in pairs({
+      ["<LeftMouse>"] = "press",
+      ["<2-LeftMouse>"] = "press2",
+      ["<3-LeftMouse>"] = "press2",
+      ["<LeftDrag>"] = "drag",
+      ["<LeftRelease>"] = "release",
+      ["<ScrollWheelUp>"] = "zoom_in",
+      ["<ScrollWheelDown>"] = "zoom_out",
+    }) do
+      MOUSE[vim.keycode(k)] = v
+    end
+  end
+  local kind = MOUSE[typed ~= "" and typed or key]
+  if not kind or not valid_win() then
+    return
+  end
+  local row, col = mouse_cell()
+  local p = state.pressed
+  if kind == "release" or kind == "drag" then
+    if not p then
+      return
+    end
+    row, col = row or p.row, col or p.col
+  elseif not row then
+    return
+  end
+  -- A release after a drag is consumed too: Neovim would start Visual mode.
+  local consume = kind ~= "press" and not (kind == "release" and not p.moved)
+  -- (only writes to the browser pipe: fine inside on_key)
+  if kind == "press" then
+    press(row, col, 1)
+  elseif kind == "press2" then
+    press(row, col, 2)
+  elseif kind == "drag" then
+    p.moved, p.row, p.col = true, row, col
+    mouse_event("mouseMoved", row, col, { button = "left", buttons = 1 })
+  elseif kind == "release" then
+    release(row, col)
+  else
+    wheel(row, col, kind == "zoom_in" and -60 or 60)
+  end
+  if consume then
+    return ""
+  end
+end
+
+---------------------------------------------------------------------------
+-- Window
+---------------------------------------------------------------------------
+
+local function setup_autocmds()
+  vim.api.nvim_clear_autocmds({ group = augroup })
+  vim.on_key(on_key, on_key_ns)
+  vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+    group = augroup,
+    callback = function(ev)
+      if not valid_win() then
+        return
+      end
+      if ev.event == "VimResized" and state.mode == "float" then
+        vim.api.nvim_win_set_config(state.win, float_config())
+      end
+      layout(ev.event == "VimResized") -- the cell size may have changed too
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinScrolled", {
+    group = augroup,
+    callback = function()
+      if valid_win() then
+        vim.api.nvim_win_call(state.win, function()
+          local v = vim.fn.winsaveview()
+          if v.topline ~= 1 or v.leftcol ~= 0 then
+            vim.fn.winrestview({ topline = 1, leftcol = 0 })
+          end
+        end)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = augroup,
+    buffer = state.buf,
+    callback = function()
+      if M.is_current() and not state.pressed then
+        mouse_event("mouseMoved", cursor_cell()) -- hover feedback
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("WinClosed", {
+    group = augroup,
+    callback = function(ev)
+      if tonumber(ev.match) == state.win and not state.closing then
+        vim.schedule(M.hide)
+      end
+    end,
+  })
+  vim.api.nvim_create_autocmd("ColorScheme", { group = augroup, callback = set_highlight })
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = augroup,
+    callback = function()
+      if state.chrome then
+        state.chrome:kill()
+      end
+    end,
+  })
+end
+
+local function open_window(mode)
+  local buf = create_buffer()
+  state.origin = vim.api.nvim_get_current_win()
+  if mode == "float" then
+    state.win = vim.api.nvim_open_win(buf, true, float_config())
+  else
+    vim.cmd(config.diagram.split or "botright vsplit")
+    state.win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_buf(state.win, buf)
+  end
+  for k, v in pairs(WIN_OPTS) do
+    pcall(vim.api.nvim_set_option_value, k, v, { win = state.win })
+  end
+  state.mode = mode
+  layout(true)
+  if mode ~= "float" and vim.api.nvim_win_is_valid(state.origin) then
+    vim.api.nvim_set_current_win(state.origin)
+  end
+end
+
+local function start_chrome(url, cb)
+  local chrome, err = require("lf.diagram.chrome").launch({
+    on_event = on_event,
+    on_exit = function()
+      state.chrome, state.ready = nil, false
+    end,
+  })
+  if not chrome then
+    return cb(err)
+  end
+  state.chrome, state.url, state.ready = chrome, url, false
+  chrome:send("Browser.getVersion", nil, function(_, ver)
+    chrome:open(url, {
+      size = { width = state.grid.width, height = state.grid.height },
+      inject = INJECT,
+      user_agent = (ver and ver.userAgent or "Mozilla/5.0") .. " " .. M.UA_TAG,
+    }, function(open_err)
+      if open_err then
+        return cb(open_err)
+      end
+      chrome:send("Page.startScreencast", { format = "png" })
+      cb()
+    end)
+  end, true)
+end
+
+--- Show the diagram served at `url` in a split or float.
+---@param mode "split"|"float"
+---@param url string
+---@param cb? fun(err?: string)
+function M.show(mode, url, cb)
+  cb = cb or function(err)
+    if err then
+      util.error("Diagram view: " .. err)
+    end
+  end
+  local ok, why = kitty.detect()
+  if not ok then
+    return cb(why)
+  end
+  if valid_win() then
+    if state.mode == mode then
+      if mode == "float" then
+        vim.api.nvim_set_current_win(state.win)
+      end
+      return cb()
+    end
+    M.hide()
+  end
+  state.id = state.id or kitty.new_id()
+  set_highlight()
+  open_window(mode)
+  setup_autocmds()
+  if state.chrome and state.url == url then
+    state.chrome:send("Page.startScreencast", { format = "png" })
+    snapshot()
+    return cb()
+  end
+  if state.chrome then
+    state.chrome:close()
+    state.chrome = nil
+  end
+  start_chrome(url, cb)
+end
+
+--- Close the window, keeping the page alive for the next :LFDiagram.
+function M.hide()
+  if state.pressed then
+    -- e.g. the float closed on mouse-down (Sprotty selects on press)
+    release(state.pressed.row, state.pressed.col)
+  end
+  if state.chrome then
+    state.chrome:send("Page.stopScreencast")
+  end
+  if valid_win() then
+    state.closing = true
+    local win = state.win
+    pcall(vim.api.nvim_win_close, win, true)
+    state.closing = false
+  end
+  state.win = nil
+  if state.id then
+    kitty.delete(state.id)
+  end
+end
+
+--- Close the window and the browser.
+function M.stop()
+  M.hide()
+  vim.api.nvim_clear_autocmds({ group = augroup })
+  vim.on_key(nil, on_key_ns)
+  if state.chrome then
+    state.chrome:close()
+    state.chrome = nil
+  end
+  state.ready, state.frame, state.grid = false, nil, nil
+end
+
+--- Move to the window where code should open (the one the view was opened from,
+--- else any other normal window).
+function M.focus_code()
+  local candidates = { state.origin, vim.fn.win_getid(vim.fn.winnr("#")) }
+  vim.list_extend(candidates, vim.api.nvim_tabpage_list_wins(0))
+  for _, win in ipairs(candidates) do
+    if
+      win
+      and win ~= 0
+      and win ~= state.win
+      and vim.api.nvim_win_is_valid(win)
+      and vim.api.nvim_win_get_config(win).relative == ""
+      and vim.api.nvim_win_get_tabpage(win) == vim.api.nvim_get_current_tabpage()
+    then
+      vim.api.nvim_set_current_win(win)
+      return
+    end
+  end
+  vim.cmd("aboveleft vsplit")
+end
+
+--- After jumping to code from the view: close the float (unless configured
+--- otherwise), else return to the view to keep exploring.
+function M.after_jump()
+  if not valid_win() then
+    return
+  end
+  if state.mode == "float" and (config.diagram.float or {}).close_on_jump ~= false then
+    M.hide()
+  else
+    vim.api.nvim_set_current_win(state.win)
+  end
+end
+
+--- Information for :LFDiagramStatus / :checkhealth.
+function M.info()
+  local cw, ch = kitty.cell_size()
+  return {
+    visible = valid_win(),
+    mode = state.mode,
+    browser = state.chrome ~= nil,
+    cell = cw and ("%dx%d px"):format(cw, ch) or nil,
+  }
+end
+
+return M

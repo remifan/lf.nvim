@@ -7,7 +7,8 @@ Neovim support for [Lingua Franca](https://www.lf-lang.org/) (v0.13.0, `.lf` and
 - Tree-sitter highlighting, with `{= … =}` code blocks highlighted in the target language
 - The LF language server: diagnostics, completion, hover, go-to-definition, …
 - Build and run programs, with errors in the quickfix list
-- Interactive reactor diagrams in the browser, synced both ways with the editor
+- Interactive reactor diagrams, synced both ways with the editor, in the browser
+  or right inside Neovim (kitty/Ghostty)
 - Library browser that inserts `import` statements, and an AST viewer
 
 ## Requirements
@@ -33,7 +34,7 @@ Install the language server once with `:LFLspInstall`, then check `:checkhealth 
 require("lf").setup({
   lsp = { java_args = { "-Xmx2G" } },
   build = { progress = "echo" },              -- "notify", or false with fidget.nvim
-  diagram = { no_browser = true, sync_cursor = false },
+  diagram = { display = "browser", sync_cursor = false }, -- or "split"/"float"
   keymaps = { build = "<leader>lb", run = "<leader>lr", diagram = "<leader>ld" },
 })
 ```
@@ -45,7 +46,7 @@ All options are listed in `:help lf-configuration`.
 | Command | |
 | --- | --- |
 | `:LFBuild` / `:LFRun` | Build, or build and run (`:LFBuild build-type=Release`) |
-| `:LFDiagram` | Open the interactive diagram |
+| `:LFDiagram [split\|float]` | Open the interactive diagram (browser by default) |
 | `:LFDiagramSync` | Toggle selecting the diagram element under the cursor |
 | `:LFLibrary` / `:LFImport` | Browse library reactors / insert an import |
 | `:LFShowAST` | Show the AST |
@@ -58,6 +59,11 @@ sidecar process). Clicking an element jumps to its code. Moving the cursor selec
 the element in the diagram; like in VS Code, turn this on with the sidebar's
 *Text Selects Diagram* or `:LFDiagramSync`. The viewer listens on localhost
 only; over SSH, forward the port (`ssh -L 8765:localhost:8765 …`).
+
+With `:LFDiagram split` (or `float`) the same viewer runs in a headless Chrome
+and is drawn in a Neovim window with the kitty graphics protocol, mouse and
+keyboard included. This needs kitty or Ghostty (tmux works with
+`allow-passthrough on`) and Chrome/Chromium; see `:help lf-diagram-nvim`.
 
 ## Development
 

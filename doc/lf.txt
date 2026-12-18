@@ -23,7 +23,8 @@ untargeted files (`.ulf`):
   - the Lingua Franca language server: diagnostics, completion, hover,
     go-to-definition, references, …
   - building and running programs, errors in the quickfix list
-  - interactive reactor diagrams in the browser, synchronized with the editor
+  - interactive reactor diagrams, synchronized with the editor, in the browser
+    or inside Neovim (kitty graphics protocol)
   - a library browser that inserts `import` statements, and an AST viewer
 
 Requires Neovim 0.11+. Run |:checkhealth| `lf` to check the setup.
@@ -70,6 +71,12 @@ Defaults:
         run_split = "botright 15split",
       },
       diagram = {
+        display = "browser",        -- or "split"/"float", see |lf-diagram-nvim|
+        split = "botright vsplit",  -- window command for "split"
+        float = { width = 0.8, height = 0.8, border = "rounded",
+                  close_on_jump = true },
+        chrome = nil,               -- Chrome/Chromium binary (auto-detected)
+        cell_size = nil,            -- { w, h } pixels, if not reported
         host = "127.0.0.1",
         port = 8765,                -- 0 picks a free port
         no_browser = true,          -- print the URL instead of opening it
@@ -111,12 +118,16 @@ translated automatically.
 :LFCancel                                                          *:LFCancel*
     Cancel the running build.
 
-:LFDiagram                                                        *:LFDiagram*
-:LFDiagramOpen                                                *:LFDiagramOpen*
+:LFDiagram [browser|split|float]                                  *:LFDiagram*
+:LFDiagramOpen [browser|split|float]                          *:LFDiagramOpen*
+    Open the interactive diagram, in the browser or inside Neovim (default:
+    `diagram.display`), see |lf-diagram|.
+
 :LFDiagramClose                                              *:LFDiagramClose*
 :LFDiagramToggle                                            *:LFDiagramToggle*
 :LFDiagramStatus                                            *:LFDiagramStatus*
-    Open, close or inspect the interactive diagram, see |lf-diagram|.
+    Stop the diagram viewer; show/hide the diagram (the window inside Neovim,
+    the whole viewer for the browser); show its state.
 
 :LFDiagramSync [on|off]                                       *:LFDiagramSync*
     Turn selecting the diagram element under the cursor on or off (toggle
@@ -202,7 +213,50 @@ names and from its own origin. Over SSH forward the port: >sh
     ssh -L 8765:localhost:8765 host
 <
 Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
-`stdpath("log")/lf-diagram.log`.
+`stdpath("log")/lf-diagram.log` (and the headless browser's output to
+`lf-chrome.log`).
+
+Diagrams inside Neovim                                        *lf-diagram-nvim*
+
+With `diagram.display = "split"` or `"float"` (or `:LFDiagram split`) the
+diagram is shown in a window instead of the browser. A headless Chrome renders
+the same viewer and the window shows it as an image with the kitty graphics
+protocol, so the diagram looks and behaves as in the browser: navigation in
+both directions, the sidebar, expanding and collapsing reactors.
+
+Requirements:
+  - a terminal supporting kitty graphics with Unicode placeholders: kitty
+    0.28+ or Ghostty, and 'termguicolors' (recommended)
+  - Chrome or Chromium (`diagram.chrome`, `$CHROME_PATH`, or found in $PATH)
+  - inside tmux: passthrough and true colour for the outer terminal: >tmux
+        set -g allow-passthrough on
+        set -as terminal-features ",xterm-kitty:RGB"
+<
+Otherwise |:LFDiagram| falls back to the browser. |:checkhealth| `lf` reports
+what is missing.
+
+Opening the split keeps the focus in the code; clicking an element jumps to the
+code and stays in the diagram. The float takes the focus and closes when an
+element is clicked (unless `diagram.float.close_on_jump = false`). Hiding the
+window (`q`, |:LFDiagramToggle|) keeps the page loaded, so it reopens at once;
+|:LFDiagramClose| stops the browser.
+
+Mouse: click, double-click, drag (pan) and wheel (zoom) work as in the
+browser, also when another window has the focus. Keys in the window (the
+cursor is the pointer, it hovers what it is on):
+
+    <CR>        click the element under the cursor
+    <Tab>       move to the next element (<S-Tab>: previous)
+    + -         zoom in/out at the cursor
+    H J K L     pan
+    =           fit the diagram to the window
+    r           reload the diagram
+    q           hide the window (<Esc> too, in the float)
+    g?          show these keys
+
+The window's buffer has the filetype `lfdiagram`. Clicks are mapped to the
+page using the terminal's cell size; if the terminal does not report it (see
+|:checkhealth|), set `diagram.cell_size = { width, height }` in pixels.
 
 ==============================================================================
 7. SYNTAX HIGHLIGHTING                                              *lf-syntax*
@@ -223,7 +277,7 @@ nvim-treesitter-textobjects.
     require("lf").setup(opts)           configure (see |lf-configuration|)
     require("lf.build").build(args)     |:LFBuild|
     require("lf.build").run(args)       |:LFRun|
-    require("lf.diagram").open()        |:LFDiagram|
+    require("lf.diagram").open(display) |:LFDiagram|
     require("lf.diagram").close()       |:LFDiagramClose|
     require("lf.library").import()      |:LFImport|
     require("lf.lsp").get_client(buf)   the `lf_ls` client of a buffer

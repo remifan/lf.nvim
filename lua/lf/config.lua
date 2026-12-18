@@ -45,6 +45,18 @@ local defaults = {
   },
 
   diagram = {
+    -- Where :LFDiagram shows the diagram: "browser", or inside Neovim in a
+    -- "split" or "float" (needs kitty or Ghostty, and Chrome/Chromium).
+    display = "browser",
+    -- Window command for display = "split".
+    split = "botright vsplit",
+    -- Size (fraction of the editor) and border for display = "float"; clicking
+    -- an element jumps to its code and closes the float unless close_on_jump = false.
+    float = { width = 0.8, height = 0.8, border = "rounded", close_on_jump = true },
+    -- Chrome/Chromium used to render the diagram inside Neovim (auto-detected).
+    chrome = nil, ---@type string?
+    -- Terminal cell size in pixels when the terminal does not report it.
+    cell_size = nil, ---@type [integer, integer]?
     host = "127.0.0.1",
     -- 0 picks a free port.
     port = 8765,
@@ -104,6 +116,10 @@ local function validate(o)
   vim.validate("build", o.build, "table")
   vim.validate("diagram", o.diagram, "table")
   vim.validate("diagram.port", o.diagram.port, "number")
+  vim.validate("diagram.display", o.diagram.display, function(v)
+    return v == "browser" or v == "split" or v == "float"
+  end, '"browser", "split" or "float"')
+  vim.validate("diagram.float", o.diagram.float, "table")
   vim.validate("keymaps", o.keymaps, { "table", "boolean" })
 end
 

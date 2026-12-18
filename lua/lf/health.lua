@@ -87,6 +87,24 @@ function M.check()
   else
     h.info("Viewer not installed yet (downloaded on first :LFDiagram, or built with npm)")
   end
+  local display = require("lf.config").diagram.display or "browser"
+  local report = display == "browser" and h.info or h.warn
+  local kitty_ok, terminal = require("lf.diagram.kitty").detect()
+  if kitty_ok then
+    local cw, ch = require("lf.diagram.kitty").cell_size()
+    h.ok(("Diagrams in Neovim: %s, cell %s"):format(terminal, cw and ("%dx%d px"):format(cw, ch) or "size unknown"))
+    if not cw then
+      h.info("The terminal does not report its cell size; set `diagram.cell_size` if clicks land off target")
+    end
+  else
+    report("Diagrams in Neovim unavailable: " .. terminal)
+  end
+  local chrome = require("lf.diagram.chrome").find()
+  if chrome then
+    h.ok("Chrome for diagrams in Neovim: " .. chrome)
+  else
+    report("Chrome/Chromium not found (needed for diagram.display = \"split\"/\"float\"; set `diagram.chrome`)")
+  end
   if vim.fn.executable("lfd") == 1 then
     h.ok("lfd found (:LFDiagramExport)")
   else

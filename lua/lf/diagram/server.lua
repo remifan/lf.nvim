@@ -199,6 +199,7 @@ end
 ---@field ws boolean
 ---@field frag? { op: integer, parts: string[] }
 ---@field closed? boolean
+---@field headers? table<string, string>  request headers of the WebSocket handshake (lower-case names)
 ---@field data table  free slot for the application
 
 ---@class lf.ws.Opts
@@ -335,6 +336,7 @@ function Server:_handshake(conn, headers)
       .. "\r\n\r\n"
   )
   conn.ws = true
+  conn.headers = headers
   if self.opts.on_open then
     vim.schedule(function()
       self.opts.on_open(conn)
