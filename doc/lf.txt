@@ -239,7 +239,11 @@ what is missing.
 
 Opening the split keeps the focus in the code; clicking an element jumps to the
 code and stays in the diagram. The float takes the focus and closes when an
-element is clicked (unless `diagram.float.close_on_jump = false`). Hiding the
+element is clicked (unless `diagram.float.close_on_jump = false`), but not on
+a double-click, which expands or collapses a reactor. A click that opens
+another file (the definition of an instance) leaves the diagram showing the
+same file, so a double-click still lands on it; the diagram follows the next
+LF file you switch to, or the current one with |:LFDiagram|. Hiding the
 window (`q`, |:LFDiagramToggle|) keeps the page loaded, so it reopens at once;
 |:LFDiagramClose| stops the browser.
 

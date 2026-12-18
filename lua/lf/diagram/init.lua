@@ -32,6 +32,9 @@ local state = {
   viewers = {}, ---@type table<integer, lf.diagram.Viewer>  by connection id
   uri = nil, ---@type string?  document followed by the diagrams
   jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
+  jumping = false, -- inside a jump from the diagram
+  pending_jump = nil, ---@type uv.uv_timer_t?  jump to a file not loaded yet, after a click
+  opened = nil, ---@type string?  file opened by a diagram click: entering it keeps the diagram
   augroup = nil, ---@type integer?
   prefs = nil, ---@type table<string, boolean>?  navigation preferences (see prefs())
   cursor_timer = nil, ---@type uv.uv_timer_t?
@@ -292,18 +295,44 @@ function M.on_server_action(message)
 end
 
 --- `diagram/openInTextEditor`: the user clicked an element in the diagram.
-function M.on_open_in_editor(message)
+---@param now? boolean don't wait for a double-click
+function M.on_open_in_editor(message, now)
   trace("←server openInTextEditor", message)
   local loc = type(message) == "table" and message.location
   if not loc or not loc.uri then
     return
   end
   local view = require("lf.diagram.view")
-  local from_view = view.is_current()
-  if from_view then
-    view.focus_code()
+  -- Opening a file makes the server rebuild the diagram, which swallows the
+  -- second click of a double-click (expand/collapse): after a mouse click,
+  -- open a file that isn't loaded yet once a double-click is ruled out.
+  local fname = vim.uri_to_fname(loc.uri)
+  if not now and vim.fn.bufloaded(fname) == 0 and view.clicked_recently() then
+    if state.pending_jump then
+      state.pending_jump:stop()
+    end
+    state.pending_jump = vim.defer_fn(function()
+      state.pending_jump = nil
+      M.on_open_in_editor(message, true)
+    end, vim.o.mousetime)
+    return
   end
-  local bufnr = util.jump(vim.uri_to_fname(loc.uri), loc.range and loc.range.start)
+  local from_view = view.is_current()
+  state.jumping = true
+  local ok, bufnr = pcall(function()
+    if from_view then
+      view.focus_code()
+    end
+    return util.jump(fname, loc.range and loc.range.start)
+  end)
+  state.jumping = false
+  if not ok then
+    error(bufnr)
+  end
+  local opened = vim.uri_from_bufnr(bufnr)
+  if opened ~= state.uri then
+    state.opened = opened
+  end
   vim.cmd("normal! zz")
   local pos = vim.api.nvim_win_get_cursor(0)
   state.jumped_to = { buf = bufnr, row = pos[1], col = pos[2] }
@@ -368,10 +397,15 @@ local function follow(bufnr)
     return
   end
   local uri = vim.uri_from_bufnr(bufnr)
-  if uri ~= state.uri then
-    state.uri = uri
-    refresh_all()
+  -- A click in the diagram that opens another file (the definition of an
+  -- instance, say) leaves the diagram where it is, as in VS Code: the second
+  -- click of a double-click (expand) must land on the same diagram.
+  if uri == state.uri or state.jumping or uri == state.opened then
+    return
   end
+  state.opened = nil
+  state.uri = uri
+  refresh_all()
 end
 
 --- Code → diagram: the server selects the element under the cursor when asked
@@ -527,6 +561,7 @@ function M.open(mode)
   end
   local uri_changed = state.uri ~= vim.uri_from_bufnr(bufnr)
   state.uri = vim.uri_from_bufnr(bufnr)
+  state.opened = nil
 
   local function show()
     send_preferences(client)

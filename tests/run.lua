@@ -404,6 +404,85 @@ test("diagram: after a jump the server forgets the selection, so a re-click jump
   assert(ok, err)
 end)
 
+test("diagram: a click that opens another file keeps the diagram (double-click expands)", function()
+  local D, view = require("lf.diagram"), require("lf.diagram.view")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = {
+    require_client = lsp.require_client,
+    get_client = lsp.get_client,
+    ensure = assets.ensure,
+    clicked = view.clicked_recently,
+    mousetime = vim.o.mousetime,
+  }
+  local fake = { notify = function() end }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  config.setup({ diagram = { port = 0 } })
+  local function shown()
+    local util, text = require("lf.util"), ""
+    local notify = util.notify
+    util.notify = function(msg)
+      text = msg
+    end
+    D.status()
+    util.notify = notify
+    return text:match("File:[^\n]*")
+  end
+  local function jump(file, clicked)
+    view.clicked_recently = function()
+      return clicked
+    end
+    D.on_open_in_editor({ location = { uri = vim.uri_from_fname(file), range = { start = { line = 0, character = 0 } } } })
+  end
+  local ok, err = pcall(function()
+    local hello, py, lib = fixtures .. "/Hello.lf", fixtures .. "/Py.lf", fixtures .. "/lib/Lib.lf"
+    for _, f in ipairs({ py, lib }) do
+      local b = vim.fn.bufnr(f)
+      if b > 0 then
+        vim.api.nvim_buf_delete(b, { force = true })
+      end
+    end
+    open(hello)
+    D.open("browser")
+    local before = shown()
+    assert(before:find("Hello.lf", 1, true), before)
+
+    -- a mouse click opening a file that isn't loaded waits out a double-click
+    vim.o.mousetime = 100
+    jump(py, true)
+    eq(vim.fn.bufloaded(py), 0, "not opened at once after a mouse click")
+    assert(vim.wait(1000, function()
+      return vim.api.nvim_buf_get_name(0) == py
+    end), "opened after 'mousetime'")
+    eq(shown(), before, "the diagram stays on its file")
+    vim.cmd("buffer " .. vim.fn.fnameescape(hello))
+    vim.cmd("buffer " .. vim.fn.fnameescape(py))
+    eq(shown(), before, "entering the opened file again keeps it too")
+
+    -- loaded files (and keyboard clicks) open at once
+    vim.cmd("buffer " .. vim.fn.fnameescape(hello))
+    jump(py, true)
+    eq(vim.api.nvim_buf_get_name(0), py, "a loaded file opens at once")
+
+    -- switching to another LF file yourself: the diagram follows
+    open(lib)
+    assert(shown():find("Lib.lf", 1, true), shown())
+  end)
+  D.close()
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  view.clicked_recently, vim.o.mousetime = saved.clicked, saved.mousetime
+  config.setup({})
+  assert(ok, err)
+end)
+
 ---------------------------------------------------------------------------
 -- Diagrams inside Neovim (kitty graphics + headless Chrome)
 ---------------------------------------------------------------------------

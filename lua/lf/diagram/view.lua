@@ -62,6 +62,8 @@ local state = {
   timer = nil, ---@type uv.uv_timer_t?
   settle = nil, ---@type uv.uv_timer_t?
   pressed = nil, ---@type { count: integer, moved: boolean }?
+  clicked_at = nil, ---@type integer?  time of the last mouse click (ns)
+  double_at = nil, ---@type integer?  time of the last double-click (ns)
   closing = false,
 }
 
@@ -500,14 +502,18 @@ local function on_key(key, typed)
     MOUSE = {}
     for k, v in pairs({
       ["<LeftMouse>"] = "press",
-      ["<2-LeftMouse>"] = "press2",
-      ["<3-LeftMouse>"] = "press2",
       ["<LeftDrag>"] = "drag",
       ["<LeftRelease>"] = "release",
       ["<ScrollWheelUp>"] = "zoom_in",
       ["<ScrollWheelDown>"] = "zoom_out",
     }) do
       MOUSE[vim.keycode(k)] = v
+    end
+    -- After a double-click Neovim reports <2-LeftRelease>, <2-LeftDrag>, ...
+    for n = 2, 4 do
+      MOUSE[vim.keycode(("<%d-LeftMouse>"):format(n))] = "press2"
+      MOUSE[vim.keycode(("<%d-LeftDrag>"):format(n))] = "drag"
+      MOUSE[vim.keycode(("<%d-LeftRelease>"):format(n))] = "release"
     end
   end
   local kind = MOUSE[typed ~= "" and typed or key]
@@ -528,8 +534,10 @@ local function on_key(key, typed)
   local consume = kind ~= "press" and not (kind == "release" and not p.moved)
   -- (only writes to the browser pipe: fine inside on_key)
   if kind == "press" then
+    state.clicked_at = vim.uv.hrtime()
     press(row, col, 1)
   elseif kind == "press2" then
+    state.double_at = vim.uv.hrtime()
     press(row, col, 2)
   elseif kind == "drag" then
     p.moved, p.row, p.col = true, row, col
@@ -755,11 +763,28 @@ function M.after_jump()
   if not valid_win() then
     return
   end
-  if state.mode == "float" and (config.diagram.float or {}).close_on_jump ~= false then
-    M.hide()
-  else
+  if state.mode ~= "float" or (config.diagram.float or {}).close_on_jump == false then
     vim.api.nvim_set_current_win(state.win)
+    return
   end
+  -- The jump answers the first click of a double-click too: wait out the
+  -- double-click time, and keep the float if it was one (expand/collapse).
+  if not M.clicked_recently(2) then
+    return M.hide() -- clicked with the keyboard
+  end
+  vim.api.nvim_set_current_win(state.win)
+  vim.defer_fn(function()
+    local double = state.double_at and state.double_at >= state.clicked_at
+    if not double and valid_win() and state.mode == "float" then
+      M.hide()
+    end
+  end, vim.o.mousetime)
+end
+
+--- Whether the view was clicked with the mouse within `n` × 'mousetime'.
+---@param n? number
+function M.clicked_recently(n)
+  return state.clicked_at ~= nil and vim.uv.hrtime() - state.clicked_at < (n or 1) * vim.o.mousetime * 1e6
 end
 
 --- Information for :LFDiagramStatus / :checkhealth.
