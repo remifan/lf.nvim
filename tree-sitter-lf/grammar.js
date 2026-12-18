@@ -31,7 +31,7 @@ module.exports = grammar({
   rules: {
     source_file: ($) =>
       seq(
-        $.target_declaration,
+        optional($.target_declaration),
         repeat($.import_statement),
         repeat($.preamble),
         repeat1($.reactor)

@@ -40,9 +40,10 @@ SKIP_RULES = {
 # These override the entire auto-generated rule.
 REPLACE_RULES = {
     # ── source_file (Model) ─────────────────────────────────────
+    # Xtext (since LF v0.13): (target=TargetDecl)? — optional for .ulf files.
     "source_file": """($) =>
       seq(
-        $.target_declaration,
+        optional($.target_declaration),
         repeat($.import_statement),
         repeat($.preamble),
         repeat1($.reactor)
