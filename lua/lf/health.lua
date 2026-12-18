@@ -1,55 +1,117 @@
--- Health check for Lingua Franca plugin
-
 local M = {}
 
+local h = vim.health
+
+local function version_of(cmd)
+  local ok, res = pcall(function()
+    return vim.system(cmd, { text = true }):wait(5000)
+  end)
+  if not ok or res.code ~= 0 then
+    return nil
+  end
+  return vim.trim((res.stdout ~= "" and res.stdout or res.stderr):match("[^\n]*"))
+end
+
 function M.check()
-  vim.health.start("Lingua Franca Plugin")
+  local cfg = require("lf.config").options
+  local util = require("lf.util")
 
-  -- Check Java
-  if vim.fn.executable("java") == 1 then
-    local version = vim.fn.system("java --version 2>&1 | head -n1")
-    vim.health.ok("Java found: " .. vim.trim(version))
+  h.start("lf.nvim")
+  if vim.fn.has("nvim-0.11") == 1 then
+    h.ok("Neovim " .. tostring(vim.version()))
   else
-    vim.health.error("Java not found", {
-      "Install Java 17+",
-      "https://adoptium.net/",
-    })
+    h.error("Neovim >= 0.11 is required")
   end
 
-  -- Check LSP JAR
-  local config = require("lf").get_config()
-
-  if config.lsp.jar_path and vim.fn.filereadable(config.lsp.jar_path) == 1 then
-    vim.health.ok("LSP JAR found: " .. config.lsp.jar_path)
+  h.start("Syntax (tree-sitter)")
+  local ts = require("lf.treesitter")
+  if ts.is_current() then
+    h.ok("Parser installed and up to date: " .. ts.parser_path())
+  elseif ts.is_installed() then
+    h.warn("Parser is older than this plugin's grammar", { "Run :LFTSInstall!" })
   else
-    vim.health.error("LSP JAR not found", {
-      "Install pre-built jar:  :LFLspInstall",
-      "Or build from source:",
-      "  cd /path/to/lingua-franca",
-      "  ./gradlew :lsp:shadowJar",
-    })
+    h.warn("Parser not installed", { "Open a .lf file or run :LFTSInstall" })
+  end
+  local queries = vim.api.nvim_get_runtime_file("queries/lf/highlights.scm", true)
+  if queries[1] and vim.startswith(vim.uv.fs_realpath(queries[1]) or "", vim.uv.fs_realpath(util.root()) or "?") then
+    h.ok("Queries: " .. vim.fs.dirname(queries[1]))
+  elseif queries[1] then
+    h.warn("Queries are shadowed by " .. vim.fs.dirname(queries[1]), { "Delete that directory (a copy installed by an older lf.nvim or nvim-treesitter)" })
+  else
+    h.error("Queries not found on 'runtimepath'")
+  end
+  for _, lang in ipairs({ "c", "cpp", "python", "rust", "typescript" }) do
+    if not pcall(vim.treesitter.language.add, lang) then
+      h.info(("No %s parser: code blocks of that target are not highlighted"):format(lang))
+    end
   end
 
-  -- Check Node.js (optional)
-  if vim.fn.executable("node") == 1 then
-    local version = vim.fn.system("node --version")
-    vim.health.ok("Node.js found: " .. vim.trim(version))
+  h.start("Language server")
+  if not cfg.lsp.enabled then
+    h.info("Disabled (lsp.enabled = false)")
   else
-    vim.health.warn("Node.js not found", {
-      "Required for diagram features",
-      "Install: https://nodejs.org/",
-    })
+    local java = version_of({ cfg.lsp.java_cmd, "-version" })
+    if not java then
+      h.error(("Java not found (`%s`)"):format(cfg.lsp.java_cmd), { "Install Java 17+, e.g. https://adoptium.net/" })
+    else
+      local major = tonumber(java:match('version "(%d+)') or java:match("(%d+)%.%d+%.%d+") or "")
+      if major and major < 17 then
+        h.error("Java 17+ is required, found: " .. java)
+      else
+        h.ok("Java: " .. java)
+      end
+    end
+    local lsp = require("lf.lsp")
+    local jar, source = lsp.find_jar()
+    if jar then
+      h.ok(("Server jar: %s (%s)"):format(jar, source))
+    else
+      h.error("Server jar not found", { "Run :LFLspInstall", "Or build it: ./gradlew :lsp:shadowJar in lingua-franca" })
+    end
+    local clients = vim.lsp.get_clients({ name = lsp.NAME })
+    if #clients > 0 then
+      for _, c in ipairs(clients) do
+        h.ok(("Running (id %d), root %s"):format(c.id, c.root_dir or "?"))
+      end
+    else
+      h.info("Not running (starts when an LF file is opened)")
+    end
   end
 
-  -- Check diagram server
-  local plugin_path = vim.fn.fnamemodify(debug.getinfo(1).source:sub(2), ":h:h:h")
-  if vim.fn.filereadable(plugin_path .. "/diagram-server/dist/server.js") == 1 then
-    vim.health.ok("Diagram server built")
+  h.start("Diagrams")
+  local dir, current = require("lf.diagram.assets").find()
+  if dir and current then
+    h.ok("Viewer: " .. dir)
+  elseif dir then
+    h.warn("Viewer is outdated: " .. dir, { "Run :LFDiagramBuild" })
   else
-    vim.health.warn("Diagram server not built", {
-      "Run: cd diagram-server && npm install && npm run build",
-      "Or run the install script: ./scripts/install.sh",
-    })
+    h.info("Viewer not installed yet (downloaded on first :LFDiagram, or built with npm)")
+  end
+  if vim.fn.executable("lfd") == 1 then
+    h.ok("lfd found (:LFDiagramExport)")
+  else
+    h.info("lfd not found: :LFDiagramExport is unavailable")
+  end
+
+  h.start("Tools")
+  for _, t in ipairs({ { "curl", "downloads" }, { "tar", "diagram viewer download" } }) do
+    if vim.fn.executable(t[1]) == 1 then
+      h.ok(t[1] .. " found")
+    else
+      h.warn(t[1] .. " not found (needed for " .. t[2] .. ")")
+    end
+  end
+  local cc
+  for _, c in ipairs(ts.compilers()) do
+    if vim.fn.executable(c) == 1 then
+      cc = c
+      break
+    end
+  end
+  if cc then
+    h.ok("C compiler: " .. cc)
+  else
+    h.info("No C compiler: the parser can only be downloaded")
   end
 end
 

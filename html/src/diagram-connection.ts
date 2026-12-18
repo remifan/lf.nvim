@@ -1,187 +1,95 @@
 /**
- * Simple WebSocket Connection for Sprotty Actions
+ * KLighD connection over a plain WebSocket to Neovim (lf.nvim).
  *
- * V2 Architecture: Browser communicates with Node sidecar via WebSocket.
- * The sidecar handles all LSP communication through Neovim.
+ * Wire format (JSON text frames):
+ *   browser → nvim: Sprotty ActionMessage `{clientId, action}` (forwarded as
+ *                   `diagram/accept`) or `{method, params}` for KLighD's
+ *                   `keith/*` LSP notifications.
+ *   nvim → browser: ActionMessage. Actions whose kind starts with `lf/` are
+ *                   control messages from lf.nvim and are handled here.
  */
 
 import { ActionMessage } from 'sprotty-protocol';
 import { Connection, NotificationType } from '@kieler/klighd-core';
 
+export type ControlHandler = (action: { kind: string; [key: string]: unknown }) => void;
+
 export class DiagramConnection implements Connection {
-    private webSocket: WebSocket | null = null;
-    private messageHandler: ((message: ActionMessage) => void) | null = null;
-    private readyPromise: Promise<void>;
-    private readyResolve: (() => void) | null = null;
+    private socket: WebSocket | null = null;
+    private handlers: ((message: ActionMessage) => void)[] = [];
+    private ready!: Promise<void>;
+    private resolveReady!: () => void;
+    private queue: string[] = [];
 
-    constructor() {
-        this.readyPromise = new Promise((resolve) => {
-            this.readyResolve = resolve;
-        });
+    constructor(private readonly url: string, private readonly onControl: ControlHandler) {
+        this.resetReady();
     }
 
-    // KLighD Connection interface methods
-    sendMessage(message: ActionMessage): void {
-        // Log all actions, especially element interactions
-        const action = message.action as any;
-        if (action && (action.kind === 'elementSelected' || action.kind === 'doubleClick' ||
-                       action.kind === 'invokeAction' || action.kind?.includes('element'))) {
-            console.log('[Connection] Element interaction action:', message);
-
-            // When an element is selected, also send openInSource action
-            if (action.kind === 'elementSelected' && action.selectedElementsIDs && action.selectedElementsIDs.length > 0) {
-                const elementId = action.selectedElementsIDs[0];
-
-                // Send the openInSource action separately
-                const openSourceMessage = {
-                    clientId: 'lf-diagram-viewer',
-                    action: {
-                        kind: 'openInSource',
-                        elementId: elementId
-                    }
-                };
-
-                if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN) {
-                    this.webSocket.send(JSON.stringify(openSourceMessage));
-                }
-            }
-        } else {
-            console.log(`[Connection] Sending action to sidecar: ${action?.kind || 'unknown'}`);
-            // Log computedBounds being sent
-            if (action?.kind === 'computedBounds') {
-                console.log('[Connection] 📐 Sending computedBounds response');
-            }
-        }
-
-        if (this.webSocket && this.webSocket.readyState === WebSocket.OPEN) {
-            this.webSocket.send(JSON.stringify(message));
-        } else {
-            console.warn('[Connection] WebSocket not ready, cannot send message');
-        }
+    private resetReady(): void {
+        this.ready = new Promise((resolve) => (this.resolveReady = resolve));
     }
 
-    sendNotification<T extends Record<string, unknown>>(type: NotificationType, payload: T): void {
-        console.log('[Connection] Sending notification:', type, payload);
-        // For now, wrap notifications as ActionMessages
-        this.sendMessage({
-            clientId: 'lf-diagram-viewer',
-            action: {
-                kind: type.toString(),
-                ...payload
-            }
-        });
-    }
-
-    onMessageReceived(handler: (message: ActionMessage) => void): void {
-        console.log('[Connection] Message handler registered');
-
-        // Wrap the handler to detect when diagram is loaded
-        this.messageHandler = (message: ActionMessage) => {
-            // Handle custom refresh action from Neovim
-            if (message.action && (message.action as any).kind === 'refreshDiagram') {
-                console.log('[Connection] 🔄 Refresh requested from Neovim');
-                window.dispatchEvent(new CustomEvent('refresh-diagram'));
-                return; // Don't forward this to KLighD
-            }
-
-            handler(message);
-
-            // Check if this is a SetModel or UpdateModel action (diagram loaded/updated)
-            if (message.action && (message.action.kind === 'setModel' || message.action.kind === 'updateModel')) {
-                // Store model for element lookup
-                if ((message.action as any).newRoot) {
-                    const model = (message.action as any).newRoot;
-
-                    // Dispatch custom event with model data
-                    window.dispatchEvent(new CustomEvent('diagram-model-received', {
-                        detail: model
-                    }));
-                }
-
-                // Dispatch a custom event when diagram is ready (only for initial setModel)
-                if (message.action.kind === 'setModel') {
-                    setTimeout(() => {
-                        window.dispatchEvent(new CustomEvent('diagram-ready'));
-                    }, 100);
-                }
-            }
-
-            // Dispatch custom events for element selection
-            if (message.action && message.action.kind === 'elementSelected') {
-                const action = message.action as any;
-                if (action.selectedElementsIDs) {
-                    window.dispatchEvent(new CustomEvent('diagram-element-selected', {
-                        detail: action.selectedElementsIDs
-                    }));
-                }
-            }
+    /** Connect, reconnecting automatically when Neovim restarts the viewer. */
+    connect(onOpen: () => void, onClose: () => void): void {
+        const socket = new WebSocket(this.url);
+        this.socket = socket;
+        socket.onopen = () => {
+            this.queue.splice(0).forEach((m) => socket.send(m));
+            this.resolveReady();
+            onOpen();
+        };
+        socket.onmessage = (event) => this.receive(event.data as string);
+        socket.onclose = () => {
+            this.socket = null;
+            this.resetReady();
+            onClose();
+            setTimeout(() => this.connect(onOpen, onClose), 2000);
         };
     }
 
-    onReady(): Promise<void> {
-        return this.readyPromise;
-    }
-
-    async connect(url: string): Promise<void> {
-        return new Promise((resolve, reject) => {
-            try {
-                console.log('[Connection] Connecting to sidecar:', url);
-                this.webSocket = new WebSocket(url);
-
-                this.webSocket.onopen = () => {
-                    console.log('[Connection] WebSocket connected to sidecar');
-
-                    // Mark as ready immediately (no LSP initialization needed)
-                    if (this.readyResolve) {
-                        this.readyResolve();
-                    }
-
-                    resolve();
-                };
-
-                this.webSocket.onmessage = (event: MessageEvent) => {
-                    try {
-                        const message: ActionMessage = JSON.parse(event.data);
-                        console.log('[Connection] Received action from sidecar:', message);
-
-                        // Log action kind for easier tracking
-                        if (message.action && message.action.kind) {
-                            console.log(`[Connection] Action kind: ${message.action.kind}`);
-                        }
-
-                        // Check for setModel action to detect when diagram updates
-                        if (message.action && message.action.kind === 'setModel') {
-                            console.log('[Connection] ✨ Received new diagram model!');
-                        }
-
-                        // Forward to KLighD's message handler
-                        if (this.messageHandler) {
-                            this.messageHandler(message);
-                        }
-                    } catch (error) {
-                        console.error('[Connection] Error parsing message:', error);
-                    }
-                };
-
-                this.webSocket.onerror = (error) => {
-                    console.error('[Connection] WebSocket error:', error);
-                    reject(new Error('WebSocket connection failed'));
-                };
-
-                this.webSocket.onclose = () => {
-                    console.log('[Connection] WebSocket closed');
-                };
-
-            } catch (error) {
-                reject(error);
-            }
-        });
-    }
-
-    disconnect(): void {
-        if (this.webSocket) {
-            this.webSocket.close();
-            this.webSocket = null;
+    private receive(data: string): void {
+        let message: ActionMessage;
+        try {
+            message = JSON.parse(data);
+        } catch {
+            return;
         }
+        const kind = (message.action as { kind?: string } | undefined)?.kind ?? '';
+        if (kind.startsWith('lf/')) {
+            this.onControl(message.action as never);
+            return;
+        }
+        this.handlers.forEach((handler) => handler(message));
+    }
+
+    private send(payload: unknown): void {
+        const text = JSON.stringify(payload);
+        if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+            this.socket.send(text);
+        } else {
+            this.queue.push(text);
+        }
+    }
+
+    // --- KLighD Connection interface -------------------------------------
+
+    sendMessage(message: ActionMessage): void {
+        this.send(message);
+    }
+
+    sendNotification<T extends Record<string, unknown>>(type: NotificationType, payload: T): void {
+        if (type === NotificationType.Accept) {
+            this.send(payload);
+        } else {
+            this.send({ method: type, params: payload });
+        }
+    }
+
+    onMessageReceived(handler: (message: ActionMessage) => void): void {
+        this.handlers.push(handler);
+    }
+
+    onReady(): Promise<void> {
+        return this.ready;
     }
 }

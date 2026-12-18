@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Lingua Franca Diagram - KLighD</title>
+    <title>LF diagram</title>
     <style>
         body {
             margin: 0;
@@ -38,8 +38,11 @@
             border-radius: 50%;
             background: #f48771;
         }
-        #status-indicator.connected {
+        #status-indicator.info {
             background: #4ec9b0;
+        }
+        #status-indicator.connecting {
+            background: #dcdcaa;
         }
         #diagram-container {
             width: 100vw;
@@ -87,7 +90,7 @@
         <h1>Lingua Franca Diagram Viewer</h1>
         <div id="status">
             <div id="status-indicator"></div>
-            <span id="status-text">Connecting...</span>
+            <span id="status-text">Loading…</span>
         </div>
     </div>
     <div id="diagram-container"></div>

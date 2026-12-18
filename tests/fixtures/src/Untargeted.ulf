@@ -1,0 +1,3 @@
+reactor U {
+  reaction(startup) {= print("hi") =}
+}

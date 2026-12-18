@@ -1,0 +1,26 @@
+target C {
+  timeout: 1 sec
+}
+
+import Lib from "lib/Lib.lf"
+
+reactor Source {
+  output out: int
+  timer t(0, 100 msec)
+  reaction(t) -> out {=
+    lf_set(out, 42);
+  =}
+}
+
+reactor Sink {
+  input in: int
+  reaction(in) {=
+    printf("Got %d\n", in->value);
+  =}
+}
+
+main reactor {
+  s = new Source()
+  k = new Sink()
+  s.out -> k.in
+}

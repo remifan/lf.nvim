@@ -1,0 +1,124 @@
+---@mod lf.config Configuration for lf.nvim
+
+local M = {}
+
+---@class lf.Config
+local defaults = {
+  syntax = {
+    -- Fallback target language for embedded code ("C", "Cpp", "Python", "Rust", "TypeScript")
+    -- when a file has no `target` declaration (e.g. `.ulf` files).
+    target_language = nil,
+    -- Detect the embedded language from the `target` declaration.
+    auto_detect_target = true,
+    -- Download/compile the tree-sitter parser automatically when missing or outdated.
+    auto_install = true,
+    indent = { size = 4, use_tabs = false },
+  },
+
+  lsp = {
+    -- Lingua Franca does not support Windows natively (use WSL).
+    enabled = vim.fn.has("win32") == 0,
+    -- Path (globs allowed) to lsp-*-all.jar. Auto-detected when nil, see :help lf-lsp-jar.
+    jar_path = nil,
+    java_cmd = "java",
+    java_args = { "-Xmx2G" },
+    auto_start = true,
+    on_attach = nil, ---@type fun(client: vim.lsp.Client, bufnr: integer)?
+    capabilities = nil, ---@type table?
+    settings = {},
+    -- Minimum level of `window/showMessage` notifications to display.
+    message_level = vim.log.levels.WARN,
+  },
+
+  build = {
+    -- Run a fast validation (generator/partialBuild) on save.
+    auto_validate = true,
+    -- Write the buffer before building.
+    save = true,
+    -- Show build progress reported by the server ("echo", "notify" or false).
+    -- Set to false if a progress UI such as fidget.nvim already shows LSP progress.
+    progress = "echo",
+    -- Populate (and open) the quickfix list with build errors.
+    open_quickfix = true,
+    -- Command used to open the terminal for :LFRun.
+    run_split = "botright 15split",
+  },
+
+  diagram = {
+    host = "127.0.0.1",
+    -- 0 picks a free port.
+    port = 8765,
+    -- Do not open a browser, only print the URL (handy over SSH).
+    no_browser = true,
+    -- Follow the current LF buffer in open diagrams.
+    auto_update = true,
+    -- Select (and zoom to) the diagram element under the cursor on CursorHold.
+    sync_cursor = false,
+  },
+
+  -- Buffer-local keymaps (set any to false to disable).
+  keymaps = {
+    build = "<leader>lb",
+    run = "<leader>lr",
+    validate = false,
+    diagram = "<leader>ld",
+    library = "<leader>ll",
+    show_ast = "<leader>la",
+  },
+}
+
+M.defaults = defaults
+
+---@type lf.Config
+M.options = vim.deepcopy(defaults)
+
+--- Translate legacy option names so old configs keep working.
+local function migrate(opts)
+  opts = vim.deepcopy(opts or {})
+  if opts.enable_lsp ~= nil then
+    opts.lsp = opts.lsp or {}
+    if opts.lsp.enabled == nil then
+      opts.lsp.enabled = opts.enable_lsp
+    end
+    opts.enable_lsp = nil
+  end
+  if opts.build and opts.build.show_progress == false then
+    opts.build.progress = false
+  end
+  if opts.ui and opts.ui.progress_style and opts.build and opts.build.progress == nil then
+    opts.build.progress = opts.ui.progress_style
+  end
+  if opts.build then
+    opts.build.show_progress = nil
+  end
+  opts.ui = nil -- telescope is picked up automatically through vim.ui.select
+  return opts
+end
+
+local function validate(o)
+  vim.validate("syntax", o.syntax, "table")
+  vim.validate("lsp", o.lsp, "table")
+  vim.validate("lsp.java_args", o.lsp.java_args, "table")
+  vim.validate("lsp.on_attach", o.lsp.on_attach, "function", true)
+  vim.validate("build", o.build, "table")
+  vim.validate("diagram", o.diagram, "table")
+  vim.validate("diagram.port", o.diagram.port, "number")
+  vim.validate("keymaps", o.keymaps, { "table", "boolean" })
+end
+
+---@param opts? table
+function M.setup(opts)
+  local o = vim.tbl_deep_extend("force", vim.deepcopy(defaults), migrate(opts))
+  local ok, err = pcall(validate, o)
+  if not ok then
+    vim.notify("lf.nvim: invalid configuration: " .. err, vim.log.levels.ERROR)
+    return
+  end
+  M.options = o
+end
+
+return setmetatable(M, {
+  __index = function(_, k)
+    return M.options[k]
+  end,
+})

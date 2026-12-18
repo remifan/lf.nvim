@@ -1,305 +1,255 @@
--- Build system integration for Lingua Franca
--- Handles full build, partial build, and build-and-run operations
+---@mod lf.build Build, run, validate and cancel through the language server
+
+local config = require("lf.config")
+local lsp = require("lf.lsp")
+local util = require("lf.util")
 
 local M = {}
 
--- Current build state
-M.current_build = {
-  in_progress = false,
-  progress_token = nil,
-  cancel_fn = nil,
+---@class lf.BuildState
+---@field client_id integer
+---@field kind "build"|"run"
+---@field file string
+---@field token? integer|string  progress token announced by the server
+
+---@type lf.BuildState?
+M.active = nil
+
+--- Target properties that can be overridden from the command line.
+M.properties = {
+  "auth", "build", "build-type", "cmake", "cmake-include", "compiler", "compiler-flags",
+  "docker", "export-dependency-graph", "export-to-yaml", "fast", "files", "keepalive",
+  "logging", "no-compile", "no-runtime-validation", "protobufs", "runtime-version",
+  "rust-include", "scheduler", "single-file-project", "single-threaded", "timeout",
+  "tracing", "workers",
 }
 
--- Progress stages from IntegratedBuilder
-local PROGRESS_STAGES = {
-  START = { percentage = 0, message = "Starting build..." },
-  VALIDATED = { percentage = 33, message = "Validated" },
-  GENERATED = { percentage = 67, message = "Generated code" },
-  COMPILED = { percentage = 100, message = "Compiled" },
-}
-
--- Show progress notification or echo
-local function show_progress(message, percentage)
-  local config = require("lf").get_config()
-
-  if config.ui.progress_style == "notify" then
-    vim.notify(
-      string.format("%s (%d%%)", message, percentage),
-      vim.log.levels.INFO,
-      { title = "LF Build" }
-    )
-  else
-    vim.api.nvim_echo({
-      { string.format("LF Build: %s (%d%%)", message, percentage), "Normal" },
-    }, false, {})
+local function coerce(v)
+  if v == "true" or v == "false" then
+    return v == "true"
   end
+  return tonumber(v) or v
 end
 
--- Handle build progress updates
-local function handle_progress(progress)
-  if not progress then
-    return
+--- Turn `key=value` words (or a raw JSON object) into the JSON string expected
+--- by the server (`{"properties": {...}}`, the format consumed by lfc --json).
+---@param args? string[]
+---@return string? json, string? err
+function M.encode_args(args)
+  if not args or #args == 0 then
+    return ""
   end
-
-  local percentage = progress.percentage or 0
-  local message = progress.message or "Building..."
-
-  show_progress(message, percentage)
+  local joined = table.concat(args, " ")
+  if joined:match("^%s*{") then
+    local ok, decoded = pcall(vim.json.decode, joined)
+    if not ok or type(decoded) ~= "table" then
+      return nil, "invalid JSON: " .. joined
+    end
+    return joined
+  end
+  local props = {}
+  for _, word in ipairs(args) do
+    local k, v = word:match("^([%w%-_]+)=(.*)$")
+    if k then
+      props[k] = coerce(v)
+    elseif word:match("^[%w%-_]+$") then
+      props[word] = true
+    else
+      return nil, "expected key=value, got: " .. word
+    end
+  end
+  return vim.json.encode({ properties = props })
 end
 
--- Parse diagnostics from build result
-local function parse_diagnostics(result)
-  if not result or not result.diagnostics then
-    return {}
-  end
-
+--- Command-line completion for :LFBuild / :LFRun
+function M.complete(arglead)
   local items = {}
-  for _, diag in ipairs(result.diagnostics) do
-    table.insert(items, {
-      filename = diag.uri and vim.uri_to_fname(diag.uri) or "",
-      lnum = (diag.range and diag.range.start.line or 0) + 1,
-      col = (diag.range and diag.range.start.character or 0) + 1,
-      text = diag.message or "",
-      type = diag.severity == 1 and "E" or diag.severity == 2 and "W" or "I",
-    })
+  for _, p in ipairs(M.properties) do
+    if vim.startswith(p, arglead) then
+      items[#items + 1] = p .. "="
+    end
   end
-
   return items
 end
 
--- Set quickfix list with build results
-local function set_quickfix(result)
-  local config = require("lf").get_config()
-  local items = parse_diagnostics(result)
+--- Prepare a build request for the current buffer.
+---@return vim.lsp.Client?, table?
+local function prepare(args)
+  local bufnr = vim.api.nvim_get_current_buf()
+  if not util.is_lf(bufnr) then
+    util.warn("Not a Lingua Franca buffer.")
+    return
+  end
+  if M.active then
+    util.warn("A build is already running (:LFCancel to stop it).")
+    return
+  end
+  local client = lsp.require_client(bufnr)
+  if not client then
+    return
+  end
+  local json, err = M.encode_args(args)
+  if not json then
+    util.error(err)
+    return
+  end
+  if config.build.save and vim.bo[bufnr].modified then
+    vim.cmd("silent update")
+  end
+  return client, { uri = vim.uri_from_bufnr(bufnr), json = json }
+end
 
-  if #items > 0 then
-    vim.fn.setqflist(items, "r")
-    if config.build.open_quickfix then
-      vim.cmd("copen")
+--- Collect build diagnostics from the language server into the quickfix list.
+---@return integer errors
+local function report_diagnostics(client)
+  local ns = vim.lsp.diagnostic.get_namespace(client.id)
+  local diags = vim.diagnostic.get(nil, { namespace = ns, severity = { min = vim.diagnostic.severity.WARN } })
+  local errors = 0
+  for _, d in ipairs(diags) do
+    if d.severity == vim.diagnostic.severity.ERROR then
+      errors = errors + 1
     end
-  else
-    vim.fn.setqflist({}, "r")
-    vim.cmd("cclose")
+  end
+  if config.build.open_quickfix then
+    vim.fn.setqflist({}, " ", { title = "LF build", items = vim.diagnostic.toqflist(diags) })
+    if errors > 0 then
+      vim.cmd("botright copen")
+    end
+  end
+  return errors
+end
+
+local function finish()
+  M.active = nil
+  if config.build.progress == "echo" then
+    vim.api.nvim_echo({ { "" } }, false, {})
   end
 end
 
--- Build the current file with full compilation
+---@param args? string[]  target property overrides, e.g. { "build-type=Release" }
 function M.build(args)
-  if M.current_build.in_progress then
-    vim.notify("Build already in progress", vim.log.levels.WARN)
-    return
-  end
-
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
+  local client, params = prepare(args)
   if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
     return
   end
-
-  M.current_build.in_progress = true
-  M.current_build.progress_token = vim.fn.strftime("%Y%m%d%H%M%S")
-
-  local uri = vim.uri_from_bufnr(0)
-
-  -- Convert args to JSON object string
-  -- The server expects a JSON object string, not an array
-  local json_args = "{}"
-  if args and type(args) == "table" and next(args) ~= nil then
-    -- If it's a non-empty table, encode it as JSON object
-    json_args = vim.json.encode(args)
-  end
-
-  -- LSP server expects BuildArgs { uri: string, json: string }
-  local params = {
-    uri = uri,
-    json = json_args,
-  }
-
-  -- Note: Progress tracking is handled by the LSP server internally
-  -- The server sends progress via $/progress notifications which Neovim handles automatically
-  vim.notify("Building " .. vim.fn.fnamemodify(vim.uri_to_fname(uri), ":t") .. "...", vim.log.levels.INFO)
-
-  -- Send build request
-  lsp.request("generator/build", params, function(err, result)
-    M.current_build.in_progress = false
-    M.current_build.progress_token = nil
-
+  local file = vim.fs.basename(vim.uri_to_fname(params.uri))
+  M.active = { client_id = client.id, kind = "build", file = file }
+  client:request("generator/build", params, function(err, result)
+    finish()
     if err then
-      vim.notify("Build failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-      return
+      return util.error("Build failed: " .. err.message)
     end
-
-    -- Handle result
-    if result then
-      -- The LSP server returns a string message on success
-      if type(result) == "string" then
-        -- Check if it's a success or error message
-        if result:match("Code generation complete") or result:match("executable is at") then
-          vim.notify(result, vim.log.levels.INFO)
-        elseif result:match("error") or result:match("failed") or result:match("Error") then
-          vim.notify(result, vim.log.levels.ERROR)
-        else
-          vim.notify(result, vim.log.levels.INFO)
-        end
-      elseif type(result) == "table" then
-        -- Handle structured result (if server returns this format)
-        local status = result.status or "UNKNOWN"
-        if status == "COMPILED" then
-          vim.notify("Build successful!", vim.log.levels.INFO)
-          set_quickfix(result)
-        elseif status == "FAILED" then
-          vim.notify("Build failed", vim.log.levels.ERROR)
-          set_quickfix(result)
-        elseif status == "CANCELLED" then
-          vim.notify("Build cancelled", vim.log.levels.WARN)
-        else
-          vim.notify("Build completed with status: " .. status, vim.log.levels.INFO)
-          set_quickfix(result)
-        end
-      else
-        vim.notify("Build completed: " .. vim.inspect(result), vim.log.levels.INFO)
-      end
-    else
-      vim.notify("Build completed but no result returned", vim.log.levels.WARN)
-    end
+    local errors = report_diagnostics(client)
+    local msg = type(result) == "string" and result ~= "" and result or ("Built " .. file)
+    util.notify(msg, errors > 0 and vim.log.levels.ERROR or vim.log.levels.INFO)
   end)
 end
 
--- Partial build (validation only, no compilation)
-function M.partial_build(bufnr)
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
-  if not client then
-    return
+M._term = nil ---@type integer?
+
+--- Run a command in a (reused) terminal split.
+---@param cwd string
+---@param argv string[]
+function M.run_in_terminal(cwd, argv)
+  if M._term and vim.api.nvim_buf_is_valid(M._term) then
+    vim.api.nvim_buf_delete(M._term, { force = true })
   end
-
-  bufnr = bufnr or 0
-  local uri = vim.uri_from_bufnr(bufnr)
-
-  -- Don't send notification if URI is empty
-  if not uri or uri == "" then
-    return
-  end
-
-  local params = {
-    textDocument = { uri = uri },
-  }
-
-  -- Send notification (no response expected)
-  lsp.notify_server("generator/partialBuild", params)
+  local prev = vim.api.nvim_get_current_win()
+  vim.cmd(config.build.run_split)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.fn.jobstart(argv, { term = true, cwd = cwd })
+  M._term = buf
+  vim.api.nvim_buf_set_name(buf, ("lf-run://%s"):format(table.concat(argv, " ")))
+  vim.cmd("normal! G")
+  vim.api.nvim_set_current_win(prev)
 end
 
--- Build and run the current file
-function M.build_and_run(args)
-  if M.current_build.in_progress then
-    vim.notify("Build already in progress", vim.log.levels.WARN)
-    return
-  end
-
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
+---@param args? string[]
+function M.run(args)
+  local client, params = prepare(args)
   if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
     return
   end
-
-  M.current_build.in_progress = true
-
-  local uri = vim.uri_from_bufnr(0)
-
-  -- Convert args to JSON object string
-  -- The server expects a JSON object string, not an array
-  local json_args = "{}"
-  if args and type(args) == "table" and next(args) ~= nil then
-    -- If it's a non-empty table, encode it as JSON object
-    json_args = vim.json.encode(args)
-  end
-
-  -- LSP server expects BuildArgs { uri: string, json: string }
-  local params = {
-    uri = uri,
-    json = json_args,
-  }
-
-  show_progress("Building for run...", 0)
-
-  -- Send build-and-run request
-  lsp.request("generator/buildAndRun", params, function(err, result)
-    M.current_build.in_progress = false
-
+  local file = vim.fs.basename(vim.uri_to_fname(params.uri))
+  M.active = { client_id = client.id, kind = "run", file = file }
+  client:request("generator/buildAndRun", params, function(err, result)
+    finish()
     if err then
-      vim.notify("Build and run failed: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-      return
+      return util.error("Build failed: " .. err.message)
     end
-
-    if result then
-      local command = nil
-
-      -- Handle different response formats
-      if type(result) == "string" then
-        command = result
-      elseif type(result) == "table" then
-        if result.command then
-          -- Standard format: { command: "..." }
-          command = result.command
-        elseif #result >= 2 then
-          -- Array format: [directory, executable]
-          -- Join them to create the full path
-          local dir = result[1]
-          local exe = result[2]
-          -- Remove trailing "." from directory if present
-          dir = dir:gsub("/%.$", "")
-          command = dir .. "/" .. exe
-        elseif #result == 1 then
-          command = result[1]
-        end
-      end
-
-      if command then
-        vim.notify("Build successful! Running...", vim.log.levels.INFO)
-
-        -- Open terminal and run the command
-        vim.cmd("botright split")
-        vim.cmd("terminal " .. command)
-        vim.cmd("startinsert")
-      else
-        vim.notify("Build completed but couldn't determine command: " .. vim.inspect(result), vim.log.levels.WARN)
-      end
-    else
-      vim.notify("Build and run completed but no result returned", vim.log.levels.WARN)
+    local errors = report_diagnostics(client)
+    -- result: { cwd, program, args... } or null when the build did not complete
+    if type(result) ~= "table" or #result < 2 then
+      return util.error(("Build of %s failed%s."):format(file, errors > 0 and " (see quickfix)" or ""))
     end
+    local cwd = table.remove(result, 1)
+    M.run_in_terminal(cwd, result)
   end)
 end
 
--- Cancel current build
+--- Fast validation (code generation without full compilation).
+---@param bufnr? integer
+function M.validate(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local client = lsp.get_client(bufnr)
+  if not client or not util.is_lf(bufnr) then
+    return
+  end
+  client:notify("generator/partialBuild", { uri = vim.uri_from_bufnr(bufnr), json = "" })
+end
+
 function M.cancel()
-  if not M.current_build.in_progress then
-    vim.notify("No build in progress", vim.log.levels.WARN)
-    return
+  local active = M.active
+  if not active then
+    return util.notify("No build in progress.")
   end
-
-  -- LSP supports cancellation via $/cancelRequest
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
-  if client and M.current_build.progress_token then
-    client.notify("$/cancelRequest", {
-      id = M.current_build.progress_token,
-    })
-
-    M.current_build.in_progress = false
-    M.current_build.progress_token = nil
-
-    vim.notify("Build cancelled", vim.log.levels.INFO)
+  local client = vim.lsp.get_client_by_id(active.client_id)
+  if client and active.token ~= nil then
+    client:notify("window/workDoneProgress/cancel", { token = active.token })
+    util.notify(("Cancelling build of %s..."):format(active.file))
+  else
+    util.warn("The server has not reported a cancellable build yet.")
   end
 end
 
--- Get current build status
-function M.status()
-  return {
-    in_progress = M.current_build.in_progress,
-    progress_token = M.current_build.progress_token,
-  }
+local titles = {} ---@type table<integer|string, string>
+
+--- Track `$/progress` of builds (for cancellation and display).
+function M.on_progress(ev)
+  local client = vim.lsp.get_client_by_id(ev.data.client_id)
+  if not client or client.name ~= lsp.NAME then
+    return
+  end
+  local params = ev.data.params
+  local value = params.value or {}
+  if value.kind == "begin" and M.active and M.active.client_id == client.id and value.cancellable then
+    M.active.token = params.token
+  end
+  local mode = config.build.progress
+  if not mode then
+    return
+  end
+  if value.kind == "begin" then
+    titles[params.token] = value.title
+  end
+  local title = titles[params.token] or ""
+  if value.kind == "end" then
+    titles[params.token] = nil
+  end
+  local text = table.concat(
+    vim.tbl_filter(function(s)
+      return s ~= ""
+    end, { title, value.message or "", value.percentage and (value.percentage .. "%") or "" }),
+    " "
+  )
+  if mode == "notify" then
+    if value.kind == "begin" then
+      util.notify(title ~= "" and title or "Building...")
+    end
+  elseif value.kind ~= "end" and text ~= "" then
+    vim.api.nvim_echo({ { "LF: " .. text, "Comment" } }, false, {})
+  end
 end
 
 return M

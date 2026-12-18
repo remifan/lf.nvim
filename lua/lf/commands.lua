@@ -1,295 +1,134 @@
--- User commands for Lingua Franca
--- Defines all :LF* commands
+---@mod lf.commands User commands (registered at startup, modules load lazily)
 
 local M = {}
 
-function M.setup()
-  -- Build commands
-  vim.api.nvim_create_user_command("LFBuild", function(opts)
-    local build = require("lf.build")
-    -- Only parse args if there are any
-    local args = nil
-    if opts.args and opts.args ~= "" then
-      args = vim.split(opts.args, "%s+")
-    end
-    build.build(args)
-  end, {
-    nargs = "*",
-    desc = "Build the current LF file",
-  })
+local function cmd(name, fn, opts)
+  vim.api.nvim_create_user_command(name, fn, opts or {})
+end
 
-  vim.api.nvim_create_user_command("LFRun", function(opts)
-    local build = require("lf.build")
-    -- Only parse args if there are any
-    local args = nil
-    if opts.args and opts.args ~= "" then
-      args = vim.split(opts.args, "%s+")
-    end
-    build.build_and_run(args)
-  end, {
-    nargs = "*",
-    desc = "Build and run the current LF file",
-  })
+local function args_of(o)
+  return o.fargs
+end
 
-  vim.api.nvim_create_user_command("LFCancel", function()
-    local build = require("lf.build")
-    build.cancel()
-  end, {
-    desc = "Cancel current build",
-  })
+function M.info()
+  local util = require("lf.util")
+  local cfg = require("lf.config").options
+  local lsp = require("lf.lsp")
+  local ts = require("lf.treesitter")
+  local bufnr = vim.api.nvim_get_current_buf()
+  local client = lsp.get_client(bufnr)
+  local jar, source = lsp.find_jar()
+  local lines = {
+    "Target:      "
+      .. (ts.declared_target(bufnr) or "none")
+      .. " (code blocks: "
+      .. (util.is_lf(bufnr) and ts.injection_language(bufnr) or "-")
+      .. ")",
+    "Parser:      " .. (ts.is_current() and "up to date" or ts.is_installed() and "outdated" or "not installed"),
+    "LSP:         " .. (client and ("running, root " .. vim.fn.fnamemodify(client.root_dir or "?", ":~")) or "not running"),
+    "LSP jar:     " .. (jar and (vim.fn.fnamemodify(jar, ":~") .. " (" .. source .. ")") or "not found"),
+    "Diagram:     " .. (package.loaded["lf.diagram"] and require("lf.diagram").url() or "not running"),
+    "Indent:      " .. cfg.syntax.indent.size .. (cfg.syntax.indent.use_tabs and " (tabs)" or " (spaces)"),
+  }
+  util.notify(table.concat(lines, "\n"))
+end
 
-  vim.api.nvim_create_user_command("LFValidate", function()
-    local build = require("lf.build")
-    build.partial_build()
-  end, {
-    desc = "Validate the current LF file (no compilation)",
-  })
+function M.register()
+  local B = function()
+    return require("lf.build")
+  end
+  local build_opts = { nargs = "*", complete = function(a)
+    return B().complete(a)
+  end }
 
-  -- AST commands
-  vim.api.nvim_create_user_command("LFShowAST", function()
-    local ast = require("lf.ast")
-    ast.get_ast()
-  end, {
-    desc = "Show the abstract syntax tree",
-  })
+  -- Build
+  cmd("LFBuild", function(o)
+    B().build(args_of(o))
+  end, vim.tbl_extend("force", build_opts, { desc = "Build the current LF program (args: key=value target properties)" }))
+  cmd("LFRun", function(o)
+    B().run(args_of(o))
+  end, vim.tbl_extend("force", build_opts, { desc = "Build and run the current LF program" }))
+  cmd("LFValidate", function()
+    B().validate()
+  end, { desc = "Validate the current LF file (fast, no compilation)" })
+  cmd("LFCancel", function()
+    B().cancel()
+  end, { desc = "Cancel the running build" })
 
-  vim.api.nvim_create_user_command("LFExportAST", function(opts)
-    local ast = require("lf.ast")
-    local output_file = opts.args ~= "" and opts.args or vim.fn.expand("%:r") .. ".sexp"
-    ast.export_ast(output_file)
-  end, {
-    nargs = "?",
-    complete = "file",
-    desc = "Export AST to file",
-  })
+  -- Language server
+  cmd("LFStart", function()
+    require("lf.lsp").start(0)
+  end, { desc = "Start the LF language server" })
+  cmd("LFStop", function()
+    require("lf.lsp").stop()
+  end, { desc = "Stop the LF language server" })
+  cmd("LFRestart", function()
+    require("lf.lsp").restart()
+  end, { desc = "Restart the LF language server" })
+  cmd("LFInfo", M.info, { desc = "Show lf.nvim status" })
 
-  -- Library commands
-  vim.api.nvim_create_user_command("LFLibrary", function()
-    local library = require("lf.library")
-    library.request_library()
-  end, {
-    desc = "Browse reactor library",
-  })
+  -- AST & library
+  cmd("LFShowAST", function()
+    require("lf.ast").show()
+  end, { desc = "Show the AST of the current file" })
+  cmd("LFExportAST", function(o)
+    require("lf.ast").export(o.args)
+  end, { nargs = "?", complete = "file", desc = "Write the AST to a file" })
+  cmd("LFLibrary", function()
+    require("lf.library").browse()
+  end, { desc = "Browse library reactors" })
+  cmd("LFImport", function()
+    require("lf.library").import()
+  end, { desc = "Import a library reactor" })
+  cmd("LFTargetPosition", function()
+    require("lf.library").goto_target()
+  end, { desc = "Jump to the target declaration" })
 
-  -- KLighD Diagram commands (primary, interactive)
-  vim.api.nvim_create_user_command("LFDiagramOpen", function()
-    local diagram_klighd = require("lf.diagram_klighd")
-    diagram_klighd.open()
-  end, {
-    desc = "Open interactive KLighD diagram viewer with jump-to-source",
-  })
+  -- Diagrams
+  local D = function()
+    return require("lf.diagram")
+  end
+  cmd("LFDiagram", function()
+    D().open()
+  end, { desc = "Open the interactive diagram" })
+  cmd("LFDiagramOpen", function()
+    D().open()
+  end, { desc = "Open the interactive diagram" })
+  cmd("LFDiagramClose", function()
+    D().close()
+  end, { desc = "Stop the diagram viewer" })
+  cmd("LFDiagramToggle", function()
+    D().toggle()
+  end, { desc = "Toggle the diagram viewer" })
+  cmd("LFDiagramStatus", function()
+    D().status()
+  end, { desc = "Show diagram viewer status" })
+  cmd("LFDiagramBuild", function()
+    D().install()
+  end, { desc = "Download or build the browser diagram viewer" })
+  cmd("LFDiagramExport", function(o)
+    D().export(o.args)
+  end, { nargs = "?", complete = "file", desc = "Export an SVG diagram with lfd" })
+  cmd("LFExportDiagram", function(o)
+    D().export(o.fargs[1])
+  end, { nargs = "*", complete = "file", desc = "Export an SVG diagram with lfd (alias)" })
 
-  -- Alias for convenience
-  vim.api.nvim_create_user_command("LFDiagram", function()
-    local diagram_klighd = require("lf.diagram_klighd")
-    diagram_klighd.open()
-  end, {
-    desc = "Open interactive KLighD diagram viewer (alias for LFDiagramOpen)",
-  })
-
-  vim.api.nvim_create_user_command("LFDiagramClose", function()
-    local diagram_klighd = require("lf.diagram_klighd")
-    diagram_klighd.stop()
-  end, {
-    desc = "Close KLighD diagram viewer and services",
-  })
-
-  vim.api.nvim_create_user_command("LFDiagramToggle", function()
-    local diagram_klighd = require("lf.diagram_klighd")
-    if diagram_klighd.is_running() then
-      diagram_klighd.stop()
-    else
-      diagram_klighd.open()
-    end
-  end, {
-    desc = "Toggle KLighD diagram viewer",
-  })
-
-  vim.api.nvim_create_user_command("LFDiagramBuild", function()
-    local diagram_klighd = require("lf.diagram_klighd")
-    diagram_klighd.build_dependencies()
-  end, {
-    desc = "Build diagram dependencies (diagram-server and frontend)",
-  })
-
-  -- Static diagram export commands
-  vim.api.nvim_create_user_command("LFDiagramExport", function()
-    local diagram = require("lf.diagram")
-    diagram.view_diagram_external()
-  end, {
-    desc = "Generate and view static diagram (external viewer)",
-  })
-
-  vim.api.nvim_create_user_command("LFExportDiagram", function(opts)
-    local diagram = require("lf.diagram")
-    local args = vim.split(opts.args, "%s+")
-    local output_file = args[1] or vim.fn.expand("%:r") .. ".svg"
-    local format = args[2] or "svg"
-    diagram.export_diagram(output_file, format)
-  end, {
-    nargs = "*",
-    complete = "file",
-    desc = "Export diagram to file (format: svg, png, pdf)",
-  })
-
-  -- LSP commands
-  vim.api.nvim_create_user_command("LFStart", function()
-    local lsp = require("lf.lsp")
-    lsp.start()
-  end, {
-    desc = "Start LF Language Server",
-  })
-
-  vim.api.nvim_create_user_command("LFStop", function()
-    local lsp = require("lf.lsp")
-    lsp.stop()
-  end, {
-    desc = "Stop LF Language Server",
-  })
-
-  vim.api.nvim_create_user_command("LFRestart", function()
-    local lsp = require("lf.lsp")
-    lsp.restart()
-  end, {
-    desc = "Restart LF Language Server",
-  })
-
-  vim.api.nvim_create_user_command("LFInfo", function()
-    local lsp = require("lf.lsp")
-    local client = lsp.get_client()
-
-    if not client then
-      vim.notify("LF Language Server is not running", vim.log.levels.WARN)
-      return
-    end
-
-    local config = require("lf").get_config()
-    local info = {
-      "Lingua Franca Language Server",
-      "",
-      "Status: Running",
-      "Client ID: " .. (lsp.client_id or "N/A"),
-      "Server Name: " .. client.name,
-      "Root Dir: " .. (client.config.root_dir or "N/A"),
-      "Java Command: " .. config.lsp.java_cmd,
-      "JAR Path: " .. config.lsp.jar_path,
-      "",
-      "Capabilities:",
-      "  - Hover: " .. (client.server_capabilities.hoverProvider and "Yes" or "No"),
-      "  - Completion: " .. (client.server_capabilities.completionProvider and "Yes" or "No"),
-      "  - Definition: " .. (client.server_capabilities.definitionProvider and "Yes" or "No"),
-      "  - References: " .. (client.server_capabilities.referencesProvider and "Yes" or "No"),
-      "  - Document Symbols: "
-        .. (client.server_capabilities.documentSymbolProvider and "Yes" or "No"),
-      "",
-      "Custom Endpoints:",
-      "  - parser/ast",
-      "  - generator/build",
-      "  - generator/buildAndRun",
-      "  - generator/getLibraryReactors",
-      "  - generator/getTargetPosition",
-    }
-
-    -- Create floating window
-    local buf = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, info)
-    vim.api.nvim_buf_set_option(buf, "modifiable", false)
-    vim.api.nvim_buf_set_option(buf, "filetype", "markdown")
-
-    local width = 60
-    local height = #info
-    local win = vim.api.nvim_open_win(buf, true, {
-      relative = "editor",
-      width = width,
-      height = height,
-      col = (vim.o.columns - width) / 2,
-      row = (vim.o.lines - height) / 2,
-      style = "minimal",
-      border = "rounded",
-      title = " LF Language Server Info ",
-      title_pos = "center",
-    })
-
-    -- Close on q or Escape
-    vim.api.nvim_buf_set_keymap(buf, "n", "q", ":close<CR>", {
-      noremap = true,
-      silent = true,
-    })
-    vim.api.nvim_buf_set_keymap(buf, "n", "<Esc>", ":close<CR>", {
-      noremap = true,
-      silent = true,
-    })
-  end, {
-    desc = "Show LF Language Server information",
-  })
-
-  -- Treesitter installation commands
-  vim.api.nvim_create_user_command("LFTSInstall", function(opts)
-    local treesitter = require("lf.treesitter")
-    treesitter.install({ force = opts.bang })
-  end, {
-    bang = true,
-    desc = "Install LF tree-sitter parser and queries (use ! to force reinstall)",
-  })
-
-  vim.api.nvim_create_user_command("LFTSUninstall", function()
-    local treesitter = require("lf.treesitter")
-    treesitter.uninstall()
-  end, {
-    desc = "Uninstall LF tree-sitter parser and queries",
-  })
-
-  vim.api.nvim_create_user_command("LFTSStatus", function()
-    local treesitter = require("lf.treesitter")
-    treesitter.status()
-  end, {
-    desc = "Show LF tree-sitter installation status",
-  })
-
-  -- LSP install commands
-  vim.api.nvim_create_user_command("LFLspInstall", function()
-    local lsp_install = require("lf.lsp_install")
-    lsp_install.install()
-  end, {
-    desc = "Download pre-built LSP server jar from GitHub releases",
-  })
-
-  vim.api.nvim_create_user_command("LFLspStatus", function()
-    local lsp_install = require("lf.lsp_install")
-    lsp_install.status()
-  end, {
-    desc = "Show LSP server installation status",
-  })
-
-  -- Target position command
-  vim.api.nvim_create_user_command("LFTargetPosition", function()
-    local lsp = require("lf.lsp")
-    local client = lsp.get_client()
-    if not client then
-      vim.notify("LF Language Server not running", vim.log.levels.ERROR)
-      return
-    end
-
-    local uri = vim.uri_from_bufnr(0)
-    lsp.request("generator/getTargetPosition", { textDocument = { uri = uri } }, function(err, result)
-      if err then
-        vim.notify("Failed to get target position: " .. err.message, vim.log.levels.ERROR)
-        return
-      end
-
-      if result and result.line then
-        vim.api.nvim_win_set_cursor(0, { result.line + 1, result.column or 0 })
-        vim.notify(
-          string.format("Target position: line %d, column %d", result.line + 1, result.column or 0),
-          vim.log.levels.INFO
-        )
-      else
-        vim.notify("No target declaration found in this file", vim.log.levels.WARN)
-      end
-    end)
-  end, {
-    desc = "Jump to target declaration",
-  })
+  -- Installation
+  cmd("LFTSInstall", function(o)
+    require("lf.treesitter").install({ force = o.bang })
+  end, { bang = true, desc = "Install the LF tree-sitter parser (! to reinstall)" })
+  cmd("LFTSUninstall", function()
+    require("lf.treesitter").uninstall()
+  end, { desc = "Remove the LF tree-sitter parser" })
+  cmd("LFTSStatus", function()
+    require("lf.treesitter").status()
+  end, { desc = "Show tree-sitter parser status" })
+  cmd("LFLspInstall", function(o)
+    require("lf.lsp_install").install({ version = o.args, select = o.bang })
+  end, { nargs = "?", bang = true, desc = "Install the LF language server ([version], ! to choose)" })
+  cmd("LFLspStatus", function()
+    require("lf.lsp_install").status()
+  end, { desc = "Show language server installation status" })
 end
 
 return M

@@ -1,276 +1,189 @@
--- LSP client configuration for Lingua Franca
--- Manages the connection to the Java-based LF Language Server
+---@mod lf.lsp Lingua Franca language server client
+
+local config = require("lf.config")
+local util = require("lf.util")
 
 local M = {}
 
-M.client_id = nil
-M.config = {}
+M.NAME = "lf_ls"
 
--- Get LSP capabilities with custom LF extensions
-local function get_capabilities()
-  local capabilities = vim.lsp.protocol.make_client_capabilities()
-
-  -- Add custom LF capabilities
-  capabilities.experimental = capabilities.experimental or {}
-  capabilities.experimental.linguaFranca = {
-    ast = true,
-    build = true,
-    diagram = true,
-    libraryReactors = true,
+--- Locate the language server jar.
+--- Order: lsp.jar_path, $LF_LSP_JAR, :LFLspInstall location, common build locations.
+---@return string? path, string? source
+function M.find_jar()
+  local function first(pattern)
+    if not pattern or pattern == "" then
+      return nil
+    end
+    local matches = vim.fn.glob(vim.fn.expand(pattern), false, true)
+    return util.newest_jar(matches)
+  end
+  local candidates = {
+    { config.lsp.jar_path, "lsp.jar_path" },
+    { vim.env.LF_LSP_JAR, "$LF_LSP_JAR" },
+    { vim.fs.joinpath(require("lf.lsp_install").install_dir(), "lsp-*-all.jar"), ":LFLspInstall" },
+    { "~/lingua-franca/lsp/build/libs/lsp-*-all.jar", "~/lingua-franca" },
   }
-
-  -- Merge with user capabilities if provided
-  if M.config.capabilities then
-    capabilities = vim.tbl_deep_extend("force", capabilities, M.config.capabilities)
-  end
-
-  return capabilities
-end
-
--- Custom on_attach handler
-local function on_attach(client, bufnr)
-  -- Enable completion triggered by <c-x><c-o>
-  vim.bo[bufnr].omnifunc = "v:lua.vim.lsp.omnifunc"
-
-  -- Default LSP keybindings
-  local opts = { noremap = true, silent = true, buffer = bufnr }
-
-  vim.keymap.set("n", "gD", vim.lsp.buf.declaration, opts)
-  vim.keymap.set("n", "gd", vim.lsp.buf.definition, opts)
-  vim.keymap.set("n", "K", vim.lsp.buf.hover, opts)
-  vim.keymap.set("n", "gi", vim.lsp.buf.implementation, opts)
-  vim.keymap.set("n", "<C-k>", vim.lsp.buf.signature_help, opts)
-  vim.keymap.set("n", "<leader>wa", vim.lsp.buf.add_workspace_folder, opts)
-  vim.keymap.set("n", "<leader>wr", vim.lsp.buf.remove_workspace_folder, opts)
-  vim.keymap.set("n", "<leader>wl", function()
-    print(vim.inspect(vim.lsp.buf.list_workspace_folders()))
-  end, opts)
-  vim.keymap.set("n", "<leader>D", vim.lsp.buf.type_definition, opts)
-  vim.keymap.set("n", "<leader>rn", vim.lsp.buf.rename, opts)
-  vim.keymap.set({ "n", "v" }, "<leader>ca", vim.lsp.buf.code_action, opts)
-  vim.keymap.set("n", "gr", vim.lsp.buf.references, opts)
-  vim.keymap.set("n", "<leader>f", function()
-    vim.lsp.buf.format({ async = true })
-  end, opts)
-
-  -- Call user on_attach if provided
-  if M.config.on_attach then
-    M.config.on_attach(client, bufnr)
-  end
-end
-
--- Build LSP server command
-local function build_cmd()
-  local cmd = { M.config.java_cmd }
-
-  -- Add Java arguments
-  if M.config.java_args and #M.config.java_args > 0 then
-    vim.list_extend(cmd, M.config.java_args)
-  end
-
-  -- Add JAR path
-  table.insert(cmd, "-jar")
-  table.insert(cmd, M.config.jar_path)
-
-  return cmd
-end
-
--- Find root directory for LF project
-local function find_root_dir()
-  -- Look for gradle files, .git, or fallback to current directory
-  local root_pattern = vim.fs.root(0, {
-    "build.gradle",
-    "build.gradle.kts",
-    "settings.gradle",
-    ".git",
-    "src-gen",
-  })
-
-  return root_pattern or vim.fn.getcwd()
-end
-
--- Setup LSP configuration
-function M.setup(config)
-  M.config = config
-
-  -- Register LF filetype if not already registered
-  vim.filetype.add({
-    extension = {
-      lf = "lf",
-    },
-  })
-end
-
--- Start the LSP client
-function M.start()
-  -- Don't start if already running
-  if M.client_id then
-    local client = vim.lsp.get_client_by_id(M.client_id)
-    if client then
-      return M.client_id
+  for _, c in ipairs(candidates) do
+    local jar = first(c[1])
+    if jar then
+      return jar, c[2]
     end
   end
+end
 
-  local cmd = build_cmd()
-  local root_dir = find_root_dir()
-
-  -- Start LSP client
-  M.client_id = vim.lsp.start({
-    name = "lf-language-server",
-    cmd = cmd,
-    root_dir = root_dir,
-    capabilities = get_capabilities(),
-    on_attach = on_attach,
-    settings = M.config.settings or {},
-    filetypes = { "lf" },
-
-    -- Custom handlers for LF-specific notifications
-    handlers = {
-      -- Suppress window/logMessage to avoid blocking
-      ["window/logMessage"] = function(err, result, ctx, config)
-        -- Silently ignore log messages from LSP server
-      end,
-      ["window/showMessage"] = function(err, result, ctx, config)
-        -- Silently ignore show messages from LSP server
-      end,
-      -- Handle library reactor notifications from server
-      ["notify/sendLibraryReactors"] = function(err, result, ctx, config)
-        if err then
-          vim.notify("Failed to receive library reactors: " .. err.message, vim.log.levels.ERROR)
-          return
-        end
-        -- Store library reactors for later use
-        local library = require("lf.library")
-        library.update_reactors(result)
-      end,
-
-      -- Handle diagram updates from LSP server
-      ["diagram/accept"] = function(err, result, ctx, config)
-        if err then
-          vim.notify("Diagram error: " .. err.message, vim.log.levels.ERROR)
-          return
-        end
-
-        -- Forward diagram to browser via sidecar
-        -- result should already be an ActionMessage from LSP
-        local sidecar = require("lf.sidecar")
-        if sidecar.is_running() then
-          sidecar.send_action_to_browser(result)
-        end
-      end,
-
-      -- Handle jump to source requests from LSP
-      ["diagram/openInTextEditor"] = function(err, result, ctx, config)
-        if err then
-          vim.notify("Error opening text editor: " .. err.message, vim.log.levels.ERROR)
-          return
-        end
-
-        -- Silently ignore
-
-        -- result should have: { location: { uri: ..., range: ... }, forceOpen: bool }
-        if result and result.location then
-          local location = result.location
-          local uri = location.uri
-          local range = location.range
-
-          -- Open file
-          local file_path = vim.uri_to_fname(uri)
-
-          -- Use edit or split based on forceOpen
-          if result.forceOpen then
-            vim.cmd("edit " .. vim.fn.fnameescape(file_path))
-          else
-            vim.cmd("edit " .. vim.fn.fnameescape(file_path))
-          end
-
-          -- Jump to position
-          if range and range.start then
-            local line = range.start.line + 1  -- LSP is 0-indexed, Vim is 1-indexed
-            local col = range.start.character
-            vim.api.nvim_win_set_cursor(0, { line, col })
-            -- Use DEBUG level to avoid blocking
-            -- Silently ignore
-          end
-        end
-      end,
-
-      -- Override default hover to handle IndexOutOfBoundsException gracefully
-      ["textDocument/hover"] = function(err, result, ctx, config)
-        if err then
-          -- Silently ignore IndexOutOfBoundsException from hover
-          if err.message and err.message:match("IndexOutOfBoundsException") then
-            return
-          end
-          -- Silently ignore
-          return
-        end
-
-        return vim.lsp.handlers["textDocument/hover"](err, result, ctx, config)
-      end,
-    },
+local function capabilities()
+  local caps = vim.lsp.protocol.make_client_capabilities()
+  caps.experimental = vim.tbl_deep_extend("force", caps.experimental or {}, {
+    linguaFranca = { ast = true, build = true, diagram = true, libraryReactors = true },
   })
-
-  if M.client_id then
-    -- Silently ignore
-  else
-    vim.notify("Failed to start LF Language Server", vim.log.levels.ERROR)
+  if config.lsp.capabilities then
+    caps = vim.tbl_deep_extend("force", caps, config.lsp.capabilities)
   end
-
-  return M.client_id
+  return caps
 end
 
--- Stop the LSP client
+local severity = { error = vim.log.levels.ERROR, warn = vim.log.levels.WARN, info = vim.log.levels.INFO }
+
+---@type table<string, lsp.Handler>
+local handlers = {
+  ["window/showMessage"] = function(_, result)
+    -- LSP MessageType: 1 Error, 2 Warning, 3 Info, 4 Log
+    local level = ({ vim.log.levels.ERROR, vim.log.levels.WARN, vim.log.levels.INFO, vim.log.levels.DEBUG })[result.type]
+      or vim.log.levels.INFO
+    if level >= config.lsp.message_level then
+      util.notify(result.message, level)
+    end
+  end,
+
+  -- KLighD: general/sendMessage(message, type)
+  ["general/sendMessage"] = function(_, params)
+    local msg, kind = params[1], params[2]
+    if type(msg) == "string" then
+      util.notify(msg, severity[kind] or vim.log.levels.INFO)
+    end
+  end,
+
+  -- KLighD interactive layout writes constraints back into the source.
+  ["general/replaceContentInFile"] = function(_, params, ctx)
+    local uri, content, range = params[1], params[2], params[3]
+    local client = vim.lsp.get_client_by_id(ctx.client_id)
+    local bufnr = vim.uri_to_bufnr(uri)
+    vim.fn.bufload(bufnr)
+    vim.lsp.util.apply_text_edits(
+      { { range = range, newText = content } },
+      bufnr,
+      client and client.offset_encoding or "utf-16"
+    )
+  end,
+
+  ["diagram/accept"] = function(_, message)
+    require("lf.diagram").on_server_action(message)
+  end,
+
+  ["diagram/openInTextEditor"] = function(_, message)
+    require("lf.diagram").on_open_in_editor(message)
+  end,
+
+  ["notify/sendLibraryReactors"] = function() end,
+}
+
+--- Start (or reuse) the language server for `bufnr`.
+---@param bufnr? integer
+---@return integer? client_id
+function M.start(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  if not util.is_lf(bufnr) or vim.bo[bufnr].buftype ~= "" then
+    return
+  end
+  local jar = M.find_jar()
+  if not jar then
+    if not M._warned then
+      M._warned = true
+      util.warn(
+        "Lingua Franca language server not found.\n"
+          .. "Run :LFLspInstall, set `lsp.jar_path`, or disable it with `lsp = { enabled = false }`."
+      )
+    end
+    return
+  end
+  if vim.fn.executable(config.lsp.java_cmd) == 0 then
+    if not M._warned then
+      M._warned = true
+      util.error(("Java executable `%s` not found (Java 17+ is required)."):format(config.lsp.java_cmd))
+    end
+    return
+  end
+
+  local cmd = { config.lsp.java_cmd }
+  vim.list_extend(cmd, config.lsp.java_args or {})
+  vim.list_extend(cmd, { "-jar", jar })
+
+  local root = util.project_root(bufnr)
+  return vim.lsp.start({
+    name = M.NAME,
+    cmd = cmd,
+    root_dir = root,
+    workspace_folders = root and { { uri = vim.uri_from_fname(root), name = root } } or nil,
+    capabilities = capabilities(),
+    settings = config.lsp.settings,
+    handlers = handlers,
+    on_attach = config.lsp.on_attach,
+    on_exit = vim.schedule_wrap(function(code, _, client_id)
+      require("lf.diagram").on_client_exit(client_id)
+      if code ~= 0 and code ~= 143 then
+        util.warn(("Lingua Franca language server exited with code %d (see :LspLog)."):format(code))
+      end
+    end),
+  }, { bufnr = bufnr })
+end
+
+---@param bufnr? integer
+---@return vim.lsp.Client?
+function M.get_client(bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local clients = vim.lsp.get_clients({ bufnr = bufnr, name = M.NAME })
+  if clients[1] then
+    return clients[1]
+  end
+  -- Fall back to any running LF server (e.g. when called from a non-LF buffer).
+  return vim.lsp.get_clients({ name = M.NAME })[1]
+end
+
+--- Like get_client() but tells the user when the server is not running.
+---@param bufnr? integer
+---@return vim.lsp.Client?
+function M.require_client(bufnr)
+  local client = M.get_client(bufnr)
+  if not client then
+    util.error("Lingua Franca language server is not running (see :checkhealth lf).")
+  end
+  return client
+end
+
 function M.stop()
-  if M.client_id then
-    vim.lsp.stop_client(M.client_id)
-    M.client_id = nil
-    -- Silently ignore
+  for _, client in ipairs(vim.lsp.get_clients({ name = M.NAME })) do
+    client:stop()
   end
 end
 
--- Restart the LSP client
 function M.restart()
-  M.stop()
+  local bufs = {}
+  for _, client in ipairs(vim.lsp.get_clients({ name = M.NAME })) do
+    vim.list_extend(bufs, vim.tbl_keys(client.attached_buffers))
+    client:stop(true)
+  end
+  M._warned = false
   vim.defer_fn(function()
-    M.start()
+    if #bufs == 0 and util.is_lf(0) then
+      bufs = { vim.api.nvim_get_current_buf() }
+    end
+    for _, b in ipairs(bufs) do
+      if vim.api.nvim_buf_is_valid(b) then
+        M.start(b)
+      end
+    end
   end, 500)
-end
-
--- Get the active client
-function M.get_client()
-  if M.client_id then
-    return vim.lsp.get_client_by_id(M.client_id)
-  end
-  return nil
-end
-
--- Execute a custom LSP request
-function M.request(method, params, handler)
-  local client = M.get_client()
-  if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
-    return
-  end
-
-  return client.request(method, params, handler, 0)
-end
-
--- Execute a custom LSP notification
-function M.notify_server(method, params)
-  local client = M.get_client()
-  if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
-    return
-  end
-
-  -- Use rpc.notify instead of client.notify for proper parameter handling
-  if client.rpc and client.rpc.notify then
-    return client.rpc.notify(method, params)
-  else
-    -- Fallback to request without expecting a response
-    return client.request(method, params, function() end, 0)
-  end
 end
 
 return M

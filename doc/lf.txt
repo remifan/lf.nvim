@@ -1,296 +1,219 @@
-*lf.txt*  Lingua Franca plugin for Neovim
+*lf.txt*  Lingua Franca support for Neovim
 
 ==============================================================================
-CONTENTS                                                        *lf-contents*
+CONTENTS                                                         *lf-contents*
 
-1. Introduction ...................... |lf-introduction|
-2. Installation ...................... |lf-installation|
-3. Configuration ..................... |lf-configuration|
-4. Commands .......................... |lf-commands|
-5. Functions ......................... |lf-functions|
-6. Features .......................... |lf-features|
-7. Troubleshooting ................... |lf-troubleshooting|
-8. Contributing ...................... |lf-contributing|
-
-==============================================================================
-1. INTRODUCTION                                             *lf-introduction*
-
-lf.nvim is a full-featured Neovim plugin for Lingua Franca, providing
-syntax highlighting, LSP integration, build management, and interactive
-diagram viewing.
-
-The plugin reuses the official Lingua Franca Language Server (Java-based)
-to provide feature parity with the VSCode extension.
-
-Features:
-  - Tree-sitter and fallback regex syntax highlighting
-  - Full LSP support (diagnostics, hover, completion, etc.)
-  - Custom build system integration
-  - Interactive KLighD diagram viewer in browser
-  - Reactor library browser
-  - AST viewer
+  1. Introduction ..................................... |lf-introduction|
+  2. Setup ............................................ |lf-setup|
+  3. Configuration .................................... |lf-configuration|
+  4. Commands ......................................... |lf-commands|
+  5. Language server .................................. |lf-lsp|
+  6. Diagrams ......................................... |lf-diagram|
+  7. Syntax highlighting .............................. |lf-syntax|
+  8. Lua API .......................................... |lf-api|
 
 ==============================================================================
-2. INSTALLATION                                             *lf-installation*
+1. INTRODUCTION                                              *lf-introduction*
 
-Requirements:~
-  - Neovim >= 0.10.0
-  - Java 17+ (for LSP features)
-  - curl (for :LFLspInstall)
+lf.nvim supports Lingua Franca (https://www.lf-lang.org/) programs (`.lf`) and
+untargeted files (`.ulf`):
 
-Using lazy.nvim:~
+  - tree-sitter highlighting, with code blocks `{= … =}` highlighted in the
+    target language
+  - the Lingua Franca language server: diagnostics, completion, hover,
+    go-to-definition, references, …
+  - building and running programs, errors in the quickfix list
+  - interactive reactor diagrams in the browser, synchronized with the editor
+  - a library browser that inserts `import` statements, and an AST viewer
+
+Requires Neovim 0.11+. Run |:checkhealth| `lf` to check the setup.
+
+==============================================================================
+2. SETUP                                                            *lf-setup*
+
+Install the plugin with your plugin manager. Calling `setup()` is optional:
 >lua
-  {
-    "remifan/lf.nvim",
-    ft = "lf",
-    config = function()
-      require("lf").setup({
-        enable_lsp = true,
-      })
-    end,
-  }
+    require("lf").setup({ lsp = { java_args = { "-Xmx4G" } } })
 <
-
-LSP Server Setup:~
-
-The easiest way to install the LSP server jar:
->vim
-  :LFLspInstall
-<
-
-This downloads a pre-built jar from GitHub releases. The plugin
-auto-detects it on next startup.
-
-Alternatively, build from source:
->bash
-  git clone --recursive https://github.com/lf-lang/lingua-franca.git
-  cd lingua-franca
-  ./gradlew :lsp:shadowJar
-<
-
-The JAR will be at: `lsp/build/libs/lsp-<version>-all.jar`
-
-JAR Discovery Priority:~
-
-  1. `LF_LSP_JAR` environment variable
-  2. Explicit `jar_path` in config
-  3. Auto-detection in common locations:
-     - `~/.local/share/nvim/lf-lsp/` (downloaded by :LFLspInstall)
-     - `~/lingua-franca/lsp/build/libs/`
-     - `./lsp/build/libs/` (current directory)
-     - `../lingua-franca/lsp/build/libs/` (parent directory)
-
-Tree-sitter Setup:~
->vim
-  :LFTSInstall
-<
-
-Installs the LF tree-sitter parser and query files for modern syntax
-highlighting. Requires a C compiler (gcc or clang).
+When an LF file is opened the tree-sitter parser is installed if needed, and
+the language server is started if it can be found (see |lf-lsp|). Install the
+server with |:LFLspInstall|.
 
 ==============================================================================
-3. CONFIGURATION                                           *lf-configuration*
+3. CONFIGURATION                                            *lf-configuration*
 
-Default configuration:~
+Defaults:
 >lua
-  require("lf").setup({
-    enable_lsp = true,
-    syntax = {
-      target_language = nil,       -- "C"|"Cpp"|"Python"|"Rust"|"TypeScript"
-      auto_detect_target = true,
-      indent = { size = 4, use_tabs = false },
-    },
-    lsp = {
-      jar_path = nil,              -- Auto-detected if nil
-      java_cmd = "java",
-      java_args = {"-Xmx2G"},
-      auto_start = true,
-      on_attach = nil,
-      capabilities = nil,
-      settings = {},
-    },
-    build = {
-      auto_validate = true,
-      show_progress = true,
-      open_quickfix = true,
-    },
-    ui = {
-      use_telescope = true,
-      progress_style = "notify",   -- "notify" or "echo"
-    },
-    keymaps = {
-      build = "<leader>lb",
-      run = "<leader>lr",
-      show_ast = "<leader>la",
-      library = "<leader>ll",
-      diagram = "<leader>ld",
-    },
-    diagram = {
-      no_browser = true,
-      auto_update = true,
-    },
-  })
+    {
+      syntax = {
+        target_language = nil,      -- fallback language for code blocks
+        auto_detect_target = true,  -- use the `target` declaration
+        auto_install = true,        -- install/update the parser automatically
+        indent = { size = 4, use_tabs = false },
+      },
+      lsp = {
+        enabled = true,             -- false on Windows
+        jar_path = nil,             -- see |lf-lsp-jar|
+        java_cmd = "java",
+        java_args = { "-Xmx2G" },
+        auto_start = true,
+        on_attach = nil,            -- fun(client, bufnr)
+        capabilities = nil,
+        settings = {},
+        message_level = vim.log.levels.WARN,
+      },
+      build = {
+        auto_validate = true,       -- validate on save
+        save = true,                -- write the buffer before building
+        progress = "echo",          -- "echo", "notify" or false
+        open_quickfix = true,
+        run_split = "botright 15split",
+      },
+      diagram = {
+        host = "127.0.0.1",
+        port = 8765,                -- 0 picks a free port
+        no_browser = true,          -- print the URL instead of opening it
+        auto_update = true,         -- follow the current LF buffer
+        sync_cursor = false,        -- select the element under the cursor
+      },
+      keymaps = {                   -- buffer-local, false to disable
+        build = "<leader>lb",
+        run = "<leader>lr",
+        validate = false,
+        diagram = "<leader>ld",
+        library = "<leader>ll",
+        show_ast = "<leader>la",
+      },
+    }
 <
+                                                         *b:lf_target_language*
+Set `vim.b.lf_target_language` (e.g. "Python") to choose the language of the
+code blocks of one buffer, for example for `.ulf` files.
+
+Options of older versions (`enable_lsp`, `build.show_progress`, `ui`) are
+translated automatically.
 
 ==============================================================================
-4. COMMANDS                                                     *lf-commands*
+4. COMMANDS                                                      *lf-commands*
 
-Install Commands:~
+:LFBuild [key=value ...]                                            *:LFBuild*
+    Generate code and compile the current file. Arguments set target
+    properties (|cmdline-completion| lists them), e.g.: >vim
+        :LFBuild build-type=Release fast
+        :LFBuild {"properties": {"workers": 4}}
+<
+:LFRun [key=value ...]                                                *:LFRun*
+    Build, then run the program in a terminal (`build.run_split`).
 
-:LFLspInstall                                                 *:LFLspInstall*
-  Download pre-built LSP server jar from GitHub releases.
+:LFValidate                                                      *:LFValidate*
+    Check the file without generating code.
 
-:LFLspStatus                                                   *:LFLspStatus*
-  Show LSP server installation status.
+:LFCancel                                                          *:LFCancel*
+    Cancel the running build.
 
-:LFTSInstall                                                   *:LFTSInstall*
-  Install LF tree-sitter parser and queries. Use |:LFTSInstall!| to
-  force reinstall.
+:LFDiagram                                                        *:LFDiagram*
+:LFDiagramOpen                                                *:LFDiagramOpen*
+:LFDiagramClose                                              *:LFDiagramClose*
+:LFDiagramToggle                                            *:LFDiagramToggle*
+:LFDiagramStatus                                            *:LFDiagramStatus*
+    Open, close or inspect the interactive diagram, see |lf-diagram|.
 
-:LFTSUninstall                                               *:LFTSUninstall*
-  Remove LF tree-sitter parser and queries.
+:LFDiagramExport [file]                                     *:LFDiagramExport*
+    Export the diagram as SVG with `lfd` (default: next to the file).
 
-:LFTSStatus                                                     *:LFTSStatus*
-  Show tree-sitter installation status.
+:LFDiagramBuild                                              *:LFDiagramBuild*
+    Build the diagram viewer from `html/` (needs npm).
 
-Build Commands:~
+:LFLibrary                                                        *:LFLibrary*
+    List the reactors of `src/lib/` and of installed packages, and jump to the
+    selected one.
 
-:LFBuild [args]                                                     *:LFBuild*
-  Build the current LF file with optional arguments.
+:LFImport                                                          *:LFImport*
+    Pick a library reactor and insert the `import` statement.
 
-:LFRun [args]                                                         *:LFRun*
-  Build and run the current LF file.
+:LFTargetPosition                                          *:LFTargetPosition*
+    Jump to the target declaration.
 
-:LFCancel                                                           *:LFCancel*
-  Cancel the current build operation.
-
-:LFValidate                                                       *:LFValidate*
-  Validate the current file without compilation (quick check).
-
-AST Commands:~
-
-:LFShowAST                                                         *:LFShowAST*
-  Display the abstract syntax tree in a split window.
-
+:LFShowAST                                                        *:LFShowAST*
 :LFExportAST [file]                                             *:LFExportAST*
-  Export the AST to a file (default: current file with .sexp extension).
+    Show the AST in a split, or write it to a file (default: `%:r.sexp`).
 
-Library Commands:~
+:LFStart                                                            *:LFStart*
+:LFStop                                                              *:LFStop*
+:LFRestart                                                        *:LFRestart*
+    Control the language server.
 
-:LFLibrary                                                         *:LFLibrary*
-  Browse available reactor libraries using telescope or vim.ui.select.
+:LFInfo                                                              *:LFInfo*
+    Show the state of the current buffer and of the plugin.
 
-Diagram Commands:~
+:LFTSInstall[!]                                                *:LFTSInstall*
+:LFTSUninstall                                               *:LFTSUninstall*
+:LFTSStatus                                                     *:LFTSStatus*
+    Manage the tree-sitter parser. With [!] reinstall it.
 
-:LFDiagramOpen                                               *:LFDiagramOpen*
-  Open interactive KLighD diagram viewer in browser.
-
-:LFDiagram                                                         *:LFDiagram*
-  Alias for |:LFDiagramOpen|.
-
-:LFDiagramClose                                             *:LFDiagramClose*
-  Close diagram viewer and services.
-
-:LFDiagramToggle                                           *:LFDiagramToggle*
-  Toggle diagram viewer on/off.
-
-:LFDiagramBuild                                             *:LFDiagramBuild*
-  Build diagram dependencies (diagram-server and frontend).
-
-:LFDiagramExport                                           *:LFDiagramExport*
-  Generate and view static diagram.
-
-:LFExportDiagram [file] [format]                           *:LFExportDiagram*
-  Export diagram to file (formats: svg, png, pdf).
-
-LSP Commands:~
-
-:LFStart                                                             *:LFStart*
-  Manually start the LF Language Server.
-
-:LFStop                                                               *:LFStop*
-  Stop the LF Language Server.
-
-:LFRestart                                                         *:LFRestart*
-  Restart the LF Language Server.
-
-:LFInfo                                                               *:LFInfo*
-  Show LSP server information and status.
-
-:LFTargetPosition                                           *:LFTargetPosition*
-  Jump to the target declaration in the current file.
+:LFLspInstall [version][!]                                    *:LFLspInstall*
+:LFLspStatus                                                   *:LFLspStatus*
+    Download the language server jar. With [!] pick a version.
 
 ==============================================================================
-5. FUNCTIONS                                                   *lf-functions*
+5. LANGUAGE SERVER                                                    *lf-lsp*
 
-lf.setup({config})                                                 *lf.setup()*
-  Setup the lf.nvim plugin with the given configuration.
+The server needs Java 17 or newer.
+                                                                  *lf-lsp-jar*
+The jar is the first one found in:
 
-  Parameters:~
-    {config}  (table) Configuration table (see |lf-configuration|)
+  1. `lsp.jar_path` (globs allowed)
+  2. `$LF_LSP_JAR`
+  3. `stdpath("data")/lf-lsp/` (|:LFLspInstall|)
+  4. `~/lingua-franca/lsp/build/libs/lsp-*-all.jar`
 
-lf.get_config()                                             *lf.get_config()*
-  Get the current plugin configuration.
+Build it with `./gradlew :lsp:shadowJar` in a lingua-franca checkout.
 
-  Returns:~
-    (table) Current configuration
-
-==============================================================================
-6. FEATURES                                                     *lf-features*
-
-LSP Features:~
-  - Syntax highlighting (via tree-sitter or fallback syntax file)
-  - Diagnostics (errors, warnings, info)
-  - Go to definition (gd)
-  - Go to references (gr)
-  - Hover documentation (K)
-  - Code completion (<C-x><C-o>)
-  - Document symbols
-  - Rename refactoring (<leader>rn)
-
-Custom Features:~
-  - Build system integration with progress reporting
-  - Interactive KLighD diagram viewer with jump-to-source
-  - Reactor library browser with telescope integration
-  - AST viewer with S-expression format
-  - Auto-validation on save
-  - Quickfix integration for build errors
+The client is named `lf_ls`; use `lsp.on_attach` or an |LspAttach| autocmd
+for your own mappings. Progress is published as |LspProgress| events.
 
 ==============================================================================
-7. TROUBLESHOOTING                                       *lf-troubleshooting*
+6. DIAGRAMS                                                       *lf-diagram*
 
-LSP Server Not Starting:~
-  1. Install jar:  :LFLspInstall  or  :LFLspStatus
-  2. Verify Java:  java -version  (requires Java 17+)
-  3. Check health:  :checkhealth lf
-  4. Check logs:  :LspLog  or  :messages
+|:LFDiagram| starts an HTTP/WebSocket server inside Neovim and serves the
+KLighD diagram viewer (downloaded on first use). The browser talks to the
+language server through Neovim:
 
-Build Failures:~
-  1. Ensure you're in a valid LF project
-  2. Check quickfix list: `:copen`
-  3. Verify target configuration in .lf file
-  4. Check LSP server logs
+  - clicking an element jumps to its source;
+  - with `diagram.sync_cursor`, the element under the cursor is selected;
+  - the diagram follows the current LF buffer (`diagram.auto_update`) and
+    updates when the file changes;
+  - the options sidebar (synthesis and layout options) works.
 
-Diagrams Not Opening:~
-  1. Ensure Node.js is installed: `node --version`
-  2. Try manual build: `:LFDiagramBuild`
-  3. Check sidecar logs in `:messages`
-
-Performance Issues:~
-  1. Increase JVM heap: `java_args = {"-Xmx4G"}`
-  2. Disable auto-validation: `build.auto_validate = false`
+The server listens on `diagram.host` and accepts requests only for local host
+names and from its own origin. Over SSH forward the port: >sh
+    ssh -L 8765:localhost:8765 host
+<
+Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
+`stdpath("log")/lf-diagram.log`.
 
 ==============================================================================
-8. CONTRIBUTING                                             *lf-contributing*
+7. SYNTAX HIGHLIGHTING                                              *lf-syntax*
 
-Repository: https://github.com/remifan/lf.nvim
-Issues: https://github.com/remifan/lf.nvim/issues
+The parser is generated from the upstream Xtext grammar. It is installed in
+`stdpath("data")/site/parser/` from a pre-built binary matching the plugin's
+grammar, or compiled locally (`$CC`, `cc`, `gcc` or `clang`).
 
-To contribute:
-  1. Fork the repository
-  2. Create a feature branch
-  3. Make your changes
-  4. Submit a pull request
+Code blocks are injected with the parser of the target language (`c`, `cpp`,
+`python`, `rust`, `typescript`), which must be installed separately.
+
+The queries in `queries/lf/` include `textobjects.scm` for
+nvim-treesitter-textobjects.
 
 ==============================================================================
-vim:tw=78:ts=8:ft=help:norl:
+8. LUA API                                                            *lf-api*
+
+    require("lf").setup(opts)           configure (see |lf-configuration|)
+    require("lf.build").build(args)     |:LFBuild|
+    require("lf.build").run(args)       |:LFRun|
+    require("lf.diagram").open()        |:LFDiagram|
+    require("lf.diagram").close()       |:LFDiagramClose|
+    require("lf.library").import()      |:LFImport|
+    require("lf.lsp").get_client(buf)   the `lf_ls` client of a buffer
+
+ vim:tw=78:ts=8:ft=help:norl:

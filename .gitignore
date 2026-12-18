@@ -2,9 +2,6 @@
 .claude/
 
 # Build artifacts
-diagram-server/node_modules/
-diagram-server/dist/
-diagram-server/*.log
 html/dist/
 html/node_modules/
 html/*.log

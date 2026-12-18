@@ -1,594 +1,337 @@
--- Treesitter installation for Lingua Franca
--- Provides :LFTSInstall command
--- Downloads pre-built parser from GitHub releases, falls back to local compilation
+---@mod lf.treesitter Tree-sitter parser management and target-language injections
+---
+--- Queries ship with the plugin (queries/lf/*.scm on 'runtimepath'). Only the
+--- parser library is installed: downloaded from the GitHub artifacts release
+--- (when it matches this checkout) or compiled from tree-sitter-lf/src.
+--- A stamp records which grammar the installed parser was built from, so the
+--- parser is refreshed automatically after the plugin updates its grammar.
+
+local util = require("lf.util")
 
 local M = {}
 
--- Source paths (where tree-sitter-lf is located) for local fallback
--- Users can override this via setup()
-M.config = {
-  -- Path to tree-sitter-lf source directory (for local fallback)
-  source_path = nil,
-  -- Compilers to try (in order) for local fallback
-  compilers = { vim.fn.getenv("CC"), "cc", "gcc", "clang" },
-}
+local is_win = vim.fn.has("win32") == 1
+local EXT = is_win and "dll" or "so"
 
-local uv = vim.loop
-
-local ARTIFACTS_URL = "https://github.com/remifan/lf.nvim/releases/download/artifacts"
-
--- Detect platform: returns artifact name like "lf-linux-x64.so" and parser lib extension
-local function get_platform_info()
-  local os_name = vim.loop.os_uname().sysname:lower()
-  local arch = vim.loop.os_uname().machine
-
-  local platform, ext
-  if os_name == "linux" then
-    platform = "linux"
-    ext = "so"
-  elseif os_name == "darwin" then
-    platform = "darwin"
-    ext = "so"
-  elseif os_name:match("windows") or os_name:match("mingw") then
-    platform = "win"
-    ext = "dll"
-  else
-    return nil, nil, nil
+--- C compilers to try, in order.
+function M.compilers()
+  local list = {}
+  if vim.env.CC and vim.env.CC ~= "" then
+    list[1] = vim.env.CC
   end
-
-  local cpu
-  if arch == "x86_64" or arch == "amd64" then
-    cpu = "x64"
-  elseif arch == "aarch64" or arch == "arm64" then
-    cpu = "arm64"
-  else
-    return nil, nil, nil
-  end
-
-  return "treesitter-" .. platform .. "-" .. cpu .. "." .. ext, ext, platform
+  vim.list_extend(list, { "cc", "gcc", "clang" })
+  return list
 end
 
--- Parser library filename for the current platform (lf.so or lf.dll)
-local function parser_lib_name()
-  local _, ext = get_platform_info()
-  return "lf." .. (ext or "so")
+function M.parser_path()
+  local dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "parser")
+  vim.fn.mkdir(dir, "p")
+  return vim.fs.joinpath(dir, "lf." .. EXT)
 end
 
--- Get nvim-treesitter parser installation directory
-local function get_parser_install_dir()
-  -- Try to get from nvim-treesitter config first
-  local ok, ts_configs = pcall(require, "nvim-treesitter.configs")
-  if ok then
-    local install_dir = ts_configs.get_parser_install_dir and ts_configs.get_parser_install_dir()
-    if install_dir then
-      return install_dir
-    end
-  end
-
-  -- Look for writable parser directories in runtime path
-  local paths = vim.api.nvim_get_runtime_file("parser", true)
-
-  -- Priority order: lazy.nvim > packer > user data dir
-  for _, path in ipairs(paths) do
-    if path:match("lazy/nvim%-treesitter/parser") then
-      local test_file = path .. "/.write_test"
-      local f = io.open(test_file, "w")
-      if f then
-        f:close()
-        os.remove(test_file)
-        return path
-      end
-    end
-  end
-
-  for _, path in ipairs(paths) do
-    if path:match("packer/") or path:match("site/pack/") then
-      local test_file = path .. "/.write_test"
-      local f = io.open(test_file, "w")
-      if f then
-        f:close()
-        os.remove(test_file)
-        return path
-      end
-    end
-  end
-
-  -- Fall back to user data directory (always writable; must be under site/
-  -- so that it's picked up via runtimepath)
-  local data_parser = vim.fn.stdpath("data") .. "/site/parser"
-  vim.fn.mkdir(data_parser, "p")
-  return data_parser
+local function stamp_path()
+  return vim.fs.joinpath(util.data_dir(), "parser.stamp")
 end
 
--- Get nvim-treesitter queries directory
-local function get_queries_dir()
-  local parser_dir = get_parser_install_dir()
-
-  -- If using nvim-treesitter (lazy or packer), queries go in same base
-  local base = vim.fn.fnamemodify(parser_dir, ":h")
-  local queries_in_ts = base .. "/queries"
-
-  -- Check if that directory exists and is writable
-  if vim.fn.isdirectory(queries_in_ts) == 1 then
-    local test_dir = queries_in_ts .. "/lf"
-    vim.fn.mkdir(test_dir, "p")
-    if vim.fn.isdirectory(test_dir) == 1 then
-      return queries_in_ts
-    end
-  end
-
-  -- Fall back to user data directory for queries
-  local data_queries = vim.fn.stdpath("data") .. "/site/queries"
-  vim.fn.mkdir(data_queries, "p")
-  return data_queries
+local function grammar_dir()
+  return vim.fs.joinpath(util.root(), "tree-sitter-lf")
 end
 
--- Find a working C compiler (for local fallback)
+local expected ---@type string?
+--- Hash identifying the grammar of this plugin checkout. CI publishes the same
+--- hash (`cat grammar.js src/scanner.c | sha256sum`) next to the binaries.
+function M.expected_stamp()
+  if not expected then
+    local dir = grammar_dir()
+    expected = util.hash_files({ vim.fs.joinpath(dir, "grammar.js"), vim.fs.joinpath(dir, "src", "scanner.c") })
+  end
+  return expected
+end
+
+function M.installed_stamp()
+  local s = util.read_file(stamp_path())
+  return s and vim.trim(s) or nil
+end
+
+function M.is_installed()
+  return util.exists(M.parser_path())
+end
+
+function M.is_current()
+  return M.is_installed() and M.installed_stamp() == M.expected_stamp()
+end
+
+--- A pre-built parser of a different grammar revision was installed as a
+--- fallback for this checkout; don't retry automatically on every start.
+local function is_fallback()
+  return M.is_installed() and M.installed_stamp() == "fallback:" .. M.expected_stamp()
+end
+
+--- Platform suffix of the pre-built artifacts, e.g. "linux-x64".
+local function platform()
+  local u = vim.uv.os_uname()
+  local os_name = u.sysname:lower()
+  local plat = (os_name == "linux" and "linux") or (os_name == "darwin" and "darwin") or (is_win and "win") or nil
+  local arch = ({ x86_64 = "x64", amd64 = "x64", AMD64 = "x64", aarch64 = "arm64", arm64 = "arm64", ARM64 = "arm64" })[u.machine]
+  return plat and arch and (plat .. "-" .. arch) or nil
+end
+
 local function find_compiler()
-  for _, cc in ipairs(M.config.compilers) do
-    if cc and type(cc) == "string" and vim.fn.executable(cc) == 1 then
+  for _, cc in ipairs(M.compilers()) do
+    if vim.fn.executable(cc) == 1 then
       return cc
     end
   end
-  return nil
 end
 
--- Find the tree-sitter-lf source directory (for local fallback)
-local function find_source_path()
-  if M.config.source_path and vim.fn.isdirectory(M.config.source_path) == 1 then
-    return M.config.source_path
-  end
-
-  local plugin_path = debug.getinfo(1, "S").source:sub(2)
-  local plugin_dir = vim.fn.fnamemodify(plugin_path, ":h:h:h:h")
-
-  local possible_paths = {
-    plugin_dir .. "/tree-sitter-lf",  -- bundled in lf.nvim
-    vim.fn.fnamemodify(plugin_dir, ":h") .. "/tree-sitter-lf",
-    vim.fn.getenv("LF_TREESITTER_PATH"),
-  }
-
-  for _, path in ipairs(possible_paths) do
-    if path and vim.fn.isdirectory(path) == 1 then
-      if vim.fn.filereadable(path .. "/grammar.js") == 1 then
-        return path
-      end
-    end
-  end
-
-  return nil
-end
-
--- Check if parser is already installed
-function M.is_installed()
-  local parser_dir = get_parser_install_dir()
-  local parser_path = parser_dir .. "/" .. parser_lib_name()
-  return vim.fn.filereadable(parser_path) == 1
-end
-
--- Check if queries are installed
-function M.queries_installed()
-  local queries_dir = get_queries_dir()
-  local highlights_path = queries_dir .. "/lf/highlights.scm"
-  return vim.fn.filereadable(highlights_path) == 1
-end
-
---- Spawn a command asynchronously, call back with exit code and stdout
----@param cmd string
----@param args string[]
----@param callback fun(code: number, stdout: string)
-local function spawn_collect(cmd, args, callback)
-  local stdout_chunks = {}
-  local stdout = uv.new_pipe(false)
-  local stderr = uv.new_pipe(false)
-  local handle
-
-  handle = uv.spawn(cmd, {
-    args = args,
-    stdio = { nil, stdout, stderr },
-  }, function(code)
-    stdout:close()
-    stderr:close()
-    handle:close()
-    vim.schedule(function()
-      callback(code, table.concat(stdout_chunks))
-    end)
-  end)
-
-  if not handle then
-    return false
-  end
-
-  stdout:read_start(function(_, data)
-    if data then table.insert(stdout_chunks, data) end
-  end)
-  stderr:read_start(function() end)
-  return true
-end
-
---- Download a file via curl
----@param url string
----@param dest string
----@param callback fun(ok: boolean, err: string|nil)
-local function download_file(url, dest, callback)
-  if vim.fn.executable("curl") == 0 then
-    callback(false, "curl is required for download")
-    return
-  end
-
-  local ok = spawn_collect("curl", { "-fSL", "-o", dest, url }, function(code)
-    if code == 0 then
-      callback(true, nil)
-    else
-      vim.fn.delete(dest)
-      callback(false, "Download failed (HTTP error)")
-    end
-  end)
-
-  if not ok then
-    callback(false, "Failed to spawn curl")
-  end
-end
-
---- Download parser binary and queries from GitHub artifacts release
----@param callback fun(ok: boolean, err: string|nil)
-local function install_from_github(callback)
-  local artifact = get_platform_info()
-  if not artifact then
-    callback(false, "Unsupported platform")
-    return
-  end
-
-  local lib_name = parser_lib_name()
-  local parser_dir = get_parser_install_dir()
-  local parser_output = parser_dir .. "/" .. lib_name
-  vim.fn.mkdir(parser_dir, "p")
-
-  local parser_url = ARTIFACTS_URL .. "/" .. artifact
-  local queries_url = ARTIFACTS_URL .. "/queries.zip"
-
-  local tmp_dir = vim.fn.tempname()
-  vim.fn.mkdir(tmp_dir, "p")
-  local tmp_parser = tmp_dir .. "/" .. lib_name
-  local tmp_queries = tmp_dir .. "/queries.zip"
-
-  vim.notify("[lf.nvim] Downloading tree-sitter parser...", vim.log.levels.INFO)
-
-  download_file(parser_url, tmp_parser, function(p_ok, p_err)
-    if not p_ok then
-      vim.fn.delete(tmp_dir, "rf")
-      callback(false, "Parser download failed: " .. (p_err or ""))
-      return
-    end
-
-    download_file(queries_url, tmp_queries, function(q_ok, q_err)
-      if not q_ok then
-        vim.fn.delete(tmp_dir, "rf")
-        callback(false, "Queries download failed: " .. (q_err or ""))
-        return
-      end
-
-      -- Install parser binary
-      local content = vim.fn.readblob(tmp_parser)
-      if vim.fn.writefile(content, parser_output, "b") ~= 0 then
-        vim.fn.delete(tmp_dir, "rf")
-        callback(false, "Failed to write parser to " .. parser_output)
-        return
-      end
-      vim.fn.setfperm(parser_output, "rwxr-xr-x")
-
-      -- Extract queries (cross-platform)
-      local queries_dst = get_queries_dir() .. "/lf"
-      vim.fn.mkdir(queries_dst, "p")
-      local unzip_cmd
-      local _, _, plat = get_platform_info()
-      if plat == "win" then
-        unzip_cmd = 'powershell -Command "Expand-Archive -Force '
-          .. "'" .. tmp_queries .. "' -DestinationPath '" .. queries_dst .. "'" .. '"'
-      else
-        unzip_cmd = "unzip -oq " .. vim.fn.shellescape(tmp_queries) .. " -d " .. vim.fn.shellescape(queries_dst)
-      end
-      local unzip_ret = os.execute(unzip_cmd)
-
-      vim.fn.delete(tmp_dir, "rf")
-
-      if unzip_ret ~= 0 then
-        callback(false, "Failed to extract queries")
-        return
-      end
-
-      callback(true, nil)
-    end)
-  end)
-end
-
--- Compile the parser from local source (fallback)
-local function compile_parser(source_path, output_path, callback)
+---@param out string
+---@param cb fun(err?: string)
+local function compile(out, cb)
   local cc = find_compiler()
   if not cc then
-    callback(false, "No C compiler found. Please install gcc or clang.")
-    return
+    return cb("no C compiler found (tried $CC, cc, gcc, clang)")
   end
-
-  local parser_c = source_path .. "/src/parser.c"
-  local scanner_c = source_path .. "/src/scanner.c"
-
-  if vim.fn.filereadable(parser_c) == 0 then
-    callback(false, "parser.c not found. Run 'npx tree-sitter generate' in " .. source_path)
-    return
+  local src = vim.fs.joinpath(grammar_dir(), "src")
+  util.notify(("Compiling the Lingua Franca parser with %s ..."):format(cc))
+  local args = { cc, "-o", out, "-shared", "-Os", "-I" .. src }
+  if not is_win then
+    table.insert(args, "-fPIC")
   end
+  vim.list_extend(args, { vim.fs.joinpath(src, "parser.c"), vim.fs.joinpath(src, "scanner.c") })
+  util.run(args, {}, function(res)
+    cb(res.code ~= 0 and ("compilation failed:\n" .. (res.stderr or "")) or nil)
+  end)
+end
 
-  local src_files = { parser_c }
-  if vim.fn.filereadable(scanner_c) == 1 then
-    table.insert(src_files, scanner_c)
+---@param out string
+---@param cb fun(err?: string, matches?: boolean)  matches: binary corresponds to this checkout
+local function download(out, cb)
+  local plat = platform()
+  if not plat then
+    return cb("no pre-built parser for this platform")
   end
-
-  local args = {
-    "-shared",
-    "-o", output_path,
-    "-fPIC",
-    "-I" .. source_path .. "/src",
-    "-O2",
-  }
-  for _, src in ipairs(src_files) do
-    table.insert(args, src)
-  end
-
-  vim.notify("[lf.nvim] Compiling parser with " .. cc .. "...", vim.log.levels.INFO)
-
-  local stdout = uv.new_pipe(false)
-  local stderr = uv.new_pipe(false)
-  local error_output = ""
-
-  local handle
-  handle = uv.spawn(cc, {
-    args = args,
-    stdio = { nil, stdout, stderr },
-  }, function(code)
-    stdout:close()
-    stderr:close()
-    handle:close()
-
-    vim.schedule(function()
-      if code == 0 then
-        callback(true, nil)
-      else
-        callback(false, "Compilation failed: " .. error_output)
-      end
+  local url = ("%s/treesitter-%s.%s"):format(util.ARTIFACTS_URL, plat, EXT)
+  util.download(url, out, function(err)
+    if err then
+      return cb(err)
+    end
+    local stamp_file = out .. ".stamp"
+    util.download(util.ARTIFACTS_URL .. "/treesitter.stamp", stamp_file, function(serr)
+      local remote = not serr and vim.trim(util.read_file(stamp_file) or "") or nil
+      os.remove(stamp_file)
+      cb(nil, remote == M.expected_stamp())
     end)
   end)
+end
 
-  if not handle then
-    callback(false, "Failed to spawn compiler: " .. cc)
+--- Remove queries/parsers that older versions of lf.nvim copied into other
+--- runtime directories; they would shadow the queries shipped with the plugin.
+--- Older plugin versions copied their queries to <data>/site/queries/lf, where
+--- they shadow the bundled ones. Remove that copy (and only that one; other
+--- shadowing copies are reported by :checkhealth lf).
+local function cleanup_legacy()
+  local dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "queries", "lf")
+  local real, plugin = vim.uv.fs_realpath(dir), vim.uv.fs_realpath(util.root())
+  if not real or not plugin or vim.startswith(real, plugin) then
     return
   end
-
-  stderr:read_start(function(_, data)
-    if data then
-      error_output = error_output .. data
-    end
-  end)
-end
-
--- Copy query files from local source (fallback)
-local function copy_queries(source_path, callback)
-  local queries_src = source_path .. "/queries"
-  local queries_dst = get_queries_dir() .. "/lf"
-  vim.fn.mkdir(queries_dst, "p")
-
-  local query_files = {
-    "highlights.scm",
-    "locals.scm",
-    "textobjects.scm",
-    "folds.scm",
-    "indents.scm",
-    "injections.scm",
-  }
-
-  local errors = {}
-  for _, qf in ipairs(query_files) do
-    local src = queries_src .. "/" .. qf
-    local dst = queries_dst .. "/" .. qf
-
-    if vim.fn.filereadable(src) == 1 then
-      local content = vim.fn.readfile(src)
-      local ok = vim.fn.writefile(content, dst)
-      if ok ~= 0 then
-        table.insert(errors, "Failed to copy " .. qf)
-      end
-    end
-  end
-
-  if #errors > 0 then
-    callback(false, table.concat(errors, "\n"))
-  else
-    callback(true, nil)
+  local head = (util.read_file(vim.fs.joinpath(dir, "highlights.scm")) or ""):sub(1, 80)
+  if head:find("Lingua Franca", 1, true) then
+    vim.fn.delete(dir, "rf")
   end
 end
 
--- Install from local source (pre-compiled binary or compile from scratch)
-local function install_from_local(source_path, opts, callback)
-  local lib_name = parser_lib_name()
-  local parser_dir = get_parser_install_dir()
-  local parser_output = parser_dir .. "/" .. lib_name
-  vim.fn.mkdir(parser_dir, "p")
-
-  -- Check if pre-compiled parser exists in source
-  local precompiled = source_path .. "/" .. lib_name
-  if vim.fn.filereadable(precompiled) == 1 and not opts.compile then
-    vim.notify("[lf.nvim] Copying pre-compiled parser...", vim.log.levels.INFO)
-    local content = vim.fn.readblob(precompiled)
-    if vim.fn.writefile(content, parser_output, "b") == 0 then
-      vim.fn.setfperm(parser_output, "rwxr-xr-x")
-      copy_queries(source_path, callback)
-      return
+local function activate()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) and util.is_lf(buf) then
+      M.start(buf)
     end
-  end
-
-  -- Compile from source
-  compile_parser(source_path, parser_output, function(ok, err)
-    if not ok then
-      callback(false, err)
-      return
-    end
-    vim.fn.setfperm(parser_output, "rwxr-xr-x")
-    copy_queries(source_path, callback)
-  end)
-end
-
-local function on_install_success(on_done)
-  vim.notify("[lf.nvim] LF treesitter parser installed successfully!", vim.log.levels.INFO)
-  pcall(function()
-    vim._ts_remove_language("lf")
-    vim.treesitter.language.add("lf")
-  end)
-  if on_done then
-    on_done()
   end
 end
 
--- Main install function
+local installing = false
+local waiters = {} ---@type fun(ok: boolean)[]
+
+--- Install (or update) the parser.
+---@param opts? { force?: boolean, compile?: boolean, on_done?: fun(ok: boolean) }
+---   compile: build from the bundled sources instead of downloading
 function M.install(opts)
   opts = opts or {}
-  local force = opts.force or false
-  local on_done = opts.on_done
-
-  -- Check if already installed
-  if M.is_installed() and M.queries_installed() and not force then
-    if on_done then
-      on_done()
-    else
-      vim.notify("[lf.nvim] LF treesitter parser is already installed. Use :LFTSInstall! to reinstall.", vim.log.levels.INFO)
+  if opts.on_done then
+    waiters[#waiters + 1] = opts.on_done
+  end
+  if installing then
+    return
+  end
+  if M.is_current() and not opts.force then
+    if not opts.on_done then
+      util.notify("Lingua Franca parser is up to date (use :LFTSInstall! to reinstall).")
     end
+    for _, w in ipairs(waiters) do
+      w(true)
+    end
+    waiters = {}
     return
   end
 
-  -- Try GitHub download first
-  install_from_github(function(ok, err)
+  installing = true
+  local was_loaded = vim._ts_has_language and vim._ts_has_language("lf")
+  local target = M.parser_path()
+  local tmp = target .. ".tmp"
+
+  local function done(err, note, fallback)
+    installing = false
+    os.remove(tmp)
+    local ok = err == nil
     if ok then
-      on_install_success(on_done)
-      return
-    end
-
-    local gh_err = err or "unknown"
-
-    -- Fall back to local source
-    local source_path = find_source_path()
-    if not source_path then
-      vim.notify(
-        "[lf.nvim] Could not download from GitHub (" .. gh_err .. ") and no local source found.\n\n" ..
-        "Ensure you have internet access, or set the local source path:\n" ..
-        "  require('lf.treesitter').setup({ source_path = '/path/to/tree-sitter-lf' })\n\n" ..
-        "Or set the LF_TREESITTER_PATH environment variable.",
-        vim.log.levels.ERROR
-      )
-      return
-    end
-
-    vim.notify("[lf.nvim] GitHub download failed (" .. gh_err .. "), falling back to local source: " .. source_path, vim.log.levels.WARN)
-
-    install_from_local(source_path, opts, function(lok, lerr)
-      if lok then
-        on_install_success(on_done)
-      else
-        vim.notify("[lf.nvim] " .. (lerr or "Unknown error"), vim.log.levels.ERROR)
+      util.write_file(stamp_path(), (fallback and "fallback:" or "") .. M.expected_stamp())
+      cleanup_legacy()
+      local msg = "Lingua Franca parser installed" .. (note and (" (" .. note .. ")") or "") .. "."
+      if was_loaded then
+        msg = msg .. " Restart Neovim to load the new parser."
       end
+      util.notify(msg)
+      if not was_loaded then
+        activate()
+      end
+    else
+      util.error("Installing the Lingua Franca parser failed: " .. err)
+    end
+    local ws = waiters
+    waiters = {}
+    for _, w in ipairs(ws) do
+      w(ok)
+    end
+  end
+
+  local function commit(note, fallback)
+    local ok, err = os.rename(tmp, target)
+    if not ok then
+      return done(("could not write %s: %s"):format(target, err))
+    end
+    done(nil, note, fallback)
+  end
+
+  util.notify("Installing the Lingua Franca tree-sitter parser ...")
+  if opts.compile then
+    return compile(tmp, function(cerr)
+      if cerr then
+        return done(cerr)
+      end
+      commit("compiled")
+    end)
+  end
+  download(tmp, function(derr, matches)
+    if not derr and matches then
+      return commit("pre-built")
+    end
+    compile(tmp, function(cerr)
+      if not cerr then
+        return commit("compiled")
+      end
+      if not derr then
+        -- Pre-built binary from a different grammar revision: better than nothing.
+        return commit("pre-built for another plugin version, " .. cerr, true)
+      end
+      done(derr .. "; " .. cerr)
     end)
   end)
 end
 
--- Uninstall the parser
 function M.uninstall()
-  local parser_dir = get_parser_install_dir()
-  local parser_path = parser_dir .. "/" .. parser_lib_name()
-  local queries_dir = get_queries_dir() .. "/lf"
-
-  local removed = false
-
-  if vim.fn.filereadable(parser_path) == 1 then
-    vim.fn.delete(parser_path)
-    removed = true
-  end
-
-  if vim.fn.isdirectory(queries_dir) == 1 then
-    vim.fn.delete(queries_dir, "rf")
-    removed = true
-  end
-
-  -- Also clean up a stale parser in the legacy location (stdpath("data")/parser
-  -- is not in runtimepath, so parsers installed there were never loaded).
-  local legacy_parser = vim.fn.stdpath("data") .. "/parser/" .. parser_lib_name()
-  if vim.fn.filereadable(legacy_parser) == 1 then
-    vim.fn.delete(legacy_parser)
-    removed = true
-  end
-
-  if removed then
-    vim.notify("[lf.nvim] LF treesitter parser uninstalled.", vim.log.levels.INFO)
-    pcall(vim._ts_remove_language, "lf")
-  else
-    vim.notify("[lf.nvim] LF treesitter parser was not installed.", vim.log.levels.WARN)
-  end
+  local removed = os.remove(M.parser_path())
+  os.remove(stamp_path())
+  cleanup_legacy()
+  util.notify(removed and "Lingua Franca parser removed (restart Neovim to unload it)." or "Parser was not installed.")
 end
 
--- Show installation status
-function M.status()
-  local parser_dir = get_parser_install_dir()
-  local queries_dir = get_queries_dir()
+--- Load the parser (from our install location first) and start highlighting.
+---@param bufnr integer
+---@return boolean started
+function M.start(bufnr)
+  local path = M.parser_path()
+  local ok = pcall(vim.treesitter.language.add, "lf", util.exists(path) and { path = path } or nil)
+  if not ok then
+    return false
+  end
+  return pcall(vim.treesitter.start, bufnr, "lf")
+end
 
-  local lines = {
-    "LF Treesitter Status",
-    "====================",
-    "",
-    "Parser directory: " .. parser_dir,
-    "Parser installed: " .. (M.is_installed() and "Yes" or "No"),
-    "",
-    "Queries directory: " .. queries_dir .. "/lf",
-    "Queries installed: " .. (M.queries_installed() and "Yes" or "No"),
-    "",
-    "Source path: " .. (find_source_path() or "Not found"),
-    "Platform artifact: " .. (get_platform_info() or "Unsupported"),
-  }
+--- Called for every LF buffer: start highlighting, installing the parser if needed.
+---@param bufnr integer
+function M.attach(bufnr)
+  local auto = require("lf.config").syntax.auto_install
+  if M.is_current() or is_fallback() or not auto then
+    if not M.start(bufnr) and auto then
+      M.install({ on_done = function() end })
+    end
+    return
+  end
+  -- Missing or outdated: start with what we have (if anything) and refresh in the background.
+  M.start(bufnr)
+  M.install({ on_done = function() end })
+end
 
-  -- Check individual query files
-  if M.queries_installed() then
-    table.insert(lines, "")
-    table.insert(lines, "Query files:")
-    local query_files = { "highlights.scm", "locals.scm", "textobjects.scm", "folds.scm", "indents.scm", "injections.scm" }
-    for _, qf in ipairs(query_files) do
-      local path = queries_dir .. "/lf/" .. qf
-      local status = vim.fn.filereadable(path) == 1 and "✓" or "✗"
-      table.insert(lines, "  " .. status .. " " .. qf)
+---------------------------------------------------------------------------
+-- Target language detection for injections
+---------------------------------------------------------------------------
+
+M.target_parsers = {
+  c = "c",
+  ccpp = "cpp",
+  cpp = "cpp",
+  python = "python",
+  typescript = "typescript",
+  rust = "rust",
+}
+
+local cache = {} ---@type table<integer, { tick: integer, lang: string|false }>
+
+--- Name of the target declared in `bufnr` ("C", "Python", ...), if any.
+---@param bufnr integer
+---@return string?
+function M.declared_target(bufnr)
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, 200, false)) do
+    local t = line:match("^%s*target%s+([%a_][%w_]*)")
+    if t then
+      return t
     end
   end
-
-  vim.notify(table.concat(lines, "\n"), vim.log.levels.INFO)
 end
 
--- Setup function to configure the module
-function M.setup(opts)
-  opts = opts or {}
-  M.config = vim.tbl_deep_extend("force", M.config, opts)
+--- Parser language used for code blocks of `bufnr`.
+---@param bufnr integer
+---@return string?
+function M.injection_language(bufnr)
+  local override = vim.b[bufnr].lf_target_language
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local c = cache[bufnr]
+  if not override and c and c.tick == tick then
+    return c.lang or nil
+  end
+  local syntax = require("lf.config").syntax
+  local target = override or (syntax.auto_detect_target and M.declared_target(bufnr)) or syntax.target_language
+  local lang = target and (M.target_parsers[target:lower()] or target:lower()) or false
+  cache[bufnr] = { tick = tick, lang = lang }
+  return lang or nil
 end
 
--- Command definitions (called from commands.lua)
-M.commands = {
-  LFInstall = {
-    run = function() M.install({ force = false }) end,
-    ["run!"] = function() M.install({ force = true }) end,
-    args = { "-bang" },
-    desc = "Install LF treesitter parser and queries",
-  },
-  LFUninstall = {
-    run = M.uninstall,
-    args = {},
-    desc = "Uninstall LF treesitter parser and queries",
-  },
-  LFTSStatus = {
-    run = M.status,
-    args = {},
-    desc = "Show LF treesitter installation status",
-  },
-}
+vim.api.nvim_create_autocmd("BufWipeout", {
+  group = vim.api.nvim_create_augroup("lf.treesitter", { clear = true }),
+  callback = function(ev)
+    cache[ev.buf] = nil
+  end,
+})
+
+function M.status()
+  local lines = {
+    "Parser:     " .. vim.fn.fnamemodify(M.parser_path(), ":~") .. (M.is_installed() and "" or " (not installed)"),
+    "Up to date: " .. (M.is_current() and "yes" or "no"),
+    "Queries:    " .. vim.fn.fnamemodify(vim.fs.joinpath(util.root(), "queries", "lf"), ":~"),
+    "Artifacts:  " .. (platform() or "unsupported platform"),
+    "Compiler:   " .. (find_compiler() or "none"),
+  }
+  util.notify(table.concat(lines, "\n"))
+end
 
 return M

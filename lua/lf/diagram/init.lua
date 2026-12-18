@@ -1,0 +1,407 @@
+---@mod lf.diagram Interactive KLighD diagrams in the browser
+---
+---   browser (KLighD/Sprotty) ⇄ WebSocket ⇄ Neovim (this module) ⇄ LSP (diagram/accept)
+---
+--- Navigation is resolved by the language server itself: with the KLighD
+--- preference `diagram.shouldSelectText` it answers element selections with
+--- `diagram/openInTextEditor`, and with `diagram.shouldSelectDiagram` it selects
+--- the diagram element under the cursor on `textDocument/documentHighlight`.
+
+local config = require("lf.config")
+local util = require("lf.util")
+
+local M = {}
+
+---@class lf.diagram.Viewer
+---@field conn lf.ws.Conn
+---@field client_id? string   Sprotty clientId of the browser tab
+---@field uri? string         document shown in the tab
+
+local state = {
+  server = nil, ---@type lf.ws.Server?
+  viewers = {}, ---@type table<integer, lf.diagram.Viewer>  by connection id
+  uri = nil, ---@type string?  document followed by the diagrams
+  jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
+  augroup = nil, ---@type integer?
+}
+
+--- Append a message to stdpath("log")/lf-diagram.log when vim.g.lf_diagram_debug is set.
+local function trace(direction, payload)
+  if not vim.g.lf_diagram_debug then
+    return
+  end
+  local text = type(payload) == "string" and payload or vim.json.encode(payload)
+  local f = io.open(vim.fs.joinpath(vim.fn.stdpath("log"), "lf-diagram.log"), "a")
+  if f then
+    f:write(os.date("%H:%M:%S "), direction, " ", #text > 2000 and (text:sub(1, 2000) .. "…") or text, "\n")
+    f:close()
+  end
+end
+
+function M.is_running()
+  return state.server ~= nil
+end
+
+function M.url()
+  if not state.server then
+    return nil
+  end
+  local host = config.diagram.host
+  if host == "0.0.0.0" or host == "127.0.0.1" or host == "::" or host == "::1" then
+    host = "localhost"
+  end
+  return ("http://%s:%d/"):format(host, state.server.port)
+end
+
+local function lsp_client()
+  return require("lf.lsp").get_client()
+end
+
+--- Navigation preferences are owned by lf.nvim (click-to-source is always on,
+--- cursor sync follows `diagram.sync_cursor`).
+local function pinned_preferences(prefs)
+  prefs = type(prefs) == "table" and prefs or {}
+  prefs["diagram.shouldSelectText"] = true
+  prefs["diagram.shouldSelectDiagram"] = config.diagram.sync_cursor
+  return prefs
+end
+
+local function send_preferences(client)
+  trace("→server preferences", pinned_preferences())
+  client:notify("keith/preferences/setPreferences", pinned_preferences())
+end
+
+---@param viewer lf.diagram.Viewer
+---@param action table
+local function send_to_viewer(viewer, action)
+  state.server:send(viewer.conn, vim.json.encode({ clientId = viewer.client_id, action = action }))
+end
+
+--- Ask every open tab to request its model again (it will get `state.uri`).
+local function refresh_all()
+  for _, v in pairs(state.viewers) do
+    if v.client_id then
+      send_to_viewer(v, { kind = "lf/refresh" })
+    end
+  end
+end
+
+---------------------------------------------------------------------------
+-- Browser → server
+---------------------------------------------------------------------------
+
+---@param conn lf.ws.Conn
+---@param text string
+local function on_browser_message(conn, text)
+  trace("browser→", text)
+  local ok, msg = pcall(vim.json.decode, text)
+  local viewer = state.viewers[conn.id]
+  if not ok or type(msg) ~= "table" or not viewer then
+    return
+  end
+
+  -- KLighD sidebar: synthesis/layout options, actions and preferences are LSP notifications.
+  if type(msg.method) == "string" then
+    local client = lsp_client()
+    if client and vim.startswith(msg.method, "keith/") then
+      local params = msg.params
+      if msg.method == "keith/preferences/setPreferences" then
+        params = pinned_preferences(params)
+      end
+      trace("→server " .. msg.method, params)
+      client:notify(msg.method, params)
+    end
+    return
+  end
+  if type(msg.action) ~= "table" then
+    return
+  end
+  if type(msg.clientId) == "string" then
+    viewer.client_id = msg.clientId
+  end
+
+  local client = lsp_client()
+  if not client then
+    return send_to_viewer(viewer, { kind = "lf/status", level = "error", message = "Language server not running" })
+  end
+
+  local action = msg.action
+  if action.kind == "requestModel" then
+    if not state.uri then
+      return send_to_viewer(viewer, { kind = "lf/status", level = "error", message = "No Lingua Franca file open" })
+    end
+    action.options = vim.tbl_extend("force", type(action.options) == "table" and action.options or {}, {
+      sourceUri = state.uri,
+      needsClientLayout = false,
+      needsServerLayout = true,
+    })
+    viewer.uri = state.uri
+    send_to_viewer(viewer, { kind = "lf/status", level = "info", message = vim.fs.basename(vim.uri_to_fname(state.uri)) })
+  end
+  client:notify("diagram/accept", msg)
+end
+
+---------------------------------------------------------------------------
+-- Server → browser / editor (called from lf.lsp handlers)
+---------------------------------------------------------------------------
+
+--- `diagram/accept` notification from the language server.
+function M.on_server_action(message)
+  trace("←server", message)
+  if not state.server or type(message) ~= "table" then
+    return
+  end
+  local text = vim.json.encode(message)
+  for _, v in pairs(state.viewers) do
+    if v.client_id == message.clientId then
+      state.server:send(v.conn, text)
+    end
+  end
+end
+
+--- `diagram/openInTextEditor`: the user clicked an element in the diagram.
+function M.on_open_in_editor(message)
+  trace("←server openInTextEditor", message)
+  local loc = type(message) == "table" and message.location
+  if not loc or not loc.uri then
+    return
+  end
+  util.jump(vim.uri_to_fname(loc.uri), loc.range and loc.range.start)
+  vim.cmd("normal! zz")
+  local pos = vim.api.nvim_win_get_cursor(0)
+  state.jumped_to = { buf = vim.api.nvim_get_current_buf(), row = pos[1], col = pos[2] }
+end
+
+function M.on_client_exit()
+  if state.server then
+    for _, v in pairs(state.viewers) do
+      send_to_viewer(v, { kind = "lf/status", level = "error", message = "Language server stopped" })
+    end
+  end
+end
+
+--- A (re)started language server attached: restore diagram state.
+---@param client vim.lsp.Client
+function M.on_lsp_attach(client)
+  if state.server then
+    send_preferences(client)
+    refresh_all()
+  end
+end
+
+---------------------------------------------------------------------------
+-- Editor → browser
+---------------------------------------------------------------------------
+
+local function follow(bufnr)
+  if not util.is_lf(bufnr) or vim.api.nvim_buf_get_name(bufnr) == "" then
+    return
+  end
+  local uri = vim.uri_from_bufnr(bufnr)
+  if uri ~= state.uri then
+    state.uri = uri
+    refresh_all()
+  end
+end
+
+local function sync_cursor(bufnr)
+  if vim.tbl_isempty(state.viewers) or not util.is_lf(bufnr) then
+    return
+  end
+  -- Don't echo a selection that came from the diagram back to it.
+  local pos, j = vim.api.nvim_win_get_cursor(0), state.jumped_to
+  if j and j.buf == bufnr and j.row == pos[1] and j.col == pos[2] then
+    return
+  end
+  state.jumped_to = nil
+  local client = require("lf.lsp").get_client(bufnr)
+  if client then
+    local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
+    client:request("textDocument/documentHighlight", params, function() end, bufnr)
+  end
+end
+
+local function setup_autocmds()
+  state.augroup = vim.api.nvim_create_augroup("lf.diagram", { clear = true })
+  if config.diagram.auto_update then
+    vim.api.nvim_create_autocmd("BufEnter", {
+      group = state.augroup,
+      callback = function(ev)
+        follow(ev.buf)
+      end,
+    })
+  end
+  if config.diagram.sync_cursor then
+    vim.api.nvim_create_autocmd("CursorHold", {
+      group = state.augroup,
+      callback = function(ev)
+        sync_cursor(ev.buf)
+      end,
+    })
+  end
+end
+
+---------------------------------------------------------------------------
+-- Lifecycle
+---------------------------------------------------------------------------
+
+---@param root string
+---@return boolean
+local function start_server(root)
+  local host = config.diagram.host == "localhost" and "127.0.0.1" or config.diagram.host
+  local server, err = require("lf.diagram.server").start({
+    host = host,
+    port = config.diagram.port,
+    root = root,
+    on_open = function(conn)
+      state.viewers[conn.id] = { conn = conn }
+    end,
+    on_message = on_browser_message,
+    on_close = function(conn)
+      local v = state.viewers[conn.id]
+      state.viewers[conn.id] = nil
+      local client = lsp_client()
+      if v and v.client_id and client then
+        client:notify("diagram/didClose", v.client_id)
+      end
+    end,
+  })
+  if not server then
+    util.error(
+      ("Cannot start the diagram server on %s:%d: %s\nSet `diagram.port = 0` to use any free port."):format(
+        host,
+        config.diagram.port,
+        err
+      )
+    )
+    return false
+  end
+  state.server = server
+  setup_autocmds()
+  return true
+end
+
+--- Open the diagram of the current file (starting the viewer if needed).
+function M.open()
+  local bufnr = vim.api.nvim_get_current_buf()
+  if not util.is_lf(bufnr) then
+    return util.warn("Diagrams are available for Lingua Franca buffers only.")
+  end
+  local client = require("lf.lsp").require_client(bufnr)
+  if not client then
+    return
+  end
+  state.uri = vim.uri_from_bufnr(bufnr)
+
+  local function show()
+    send_preferences(client)
+    local url = M.url()
+    if vim.tbl_isempty(state.viewers) then
+      if config.diagram.no_browser then
+        util.notify("Diagram viewer: " .. url)
+      else
+        local _, err = vim.ui.open(url)
+        if err then
+          util.notify("Diagram viewer: " .. url)
+        end
+      end
+    else
+      refresh_all()
+    end
+  end
+
+  if state.server then
+    return show()
+  end
+  require("lf.diagram.assets").ensure({}, function(root)
+    if root and (state.server or start_server(root)) then
+      show()
+    end
+  end)
+end
+
+function M.close()
+  if not state.server then
+    return
+  end
+  local client = lsp_client()
+  for _, v in pairs(state.viewers) do
+    if v.client_id and client then
+      client:notify("diagram/didClose", v.client_id)
+    end
+  end
+  state.server:close()
+  state.server = nil
+  state.viewers = {}
+  if state.augroup then
+    vim.api.nvim_del_augroup_by_id(state.augroup)
+    state.augroup = nil
+  end
+end
+
+function M.toggle()
+  if M.is_running() then
+    M.close()
+  else
+    M.open()
+  end
+end
+
+--- Re-download (or rebuild) the browser viewer.
+function M.install()
+  require("lf.diagram.assets").ensure({ force = true }, function(dir)
+    if dir then
+      util.notify("Diagram viewer ready: " .. vim.fn.fnamemodify(dir, ":~"))
+      if state.server then
+        util.notify("Run :LFDiagramClose and :LFDiagram to use it.")
+      end
+    end
+  end)
+end
+
+--- Render an SVG of the current file with `lfd` (Lingua Franca CLI tools).
+---@param out? string
+function M.export(out)
+  local file = vim.api.nvim_buf_get_name(0)
+  if not util.is_lf(0) or file == "" then
+    return util.warn("Not a Lingua Franca file.")
+  end
+  if vim.fn.executable("lfd") == 0 then
+    return util.error("`lfd` not found; install the Lingua Franca CLI tools (https://www.lf-lang.org/).")
+  end
+  out = vim.fn.fnamemodify((out and out ~= "") and out or vim.fn.fnamemodify(file, ":r") .. ".svg", ":p")
+  local tmp = vim.fn.tempname()
+  vim.fn.mkdir(tmp, "p")
+  util.notify("Rendering diagram with lfd ...")
+  util.run({ "lfd", file }, { cwd = tmp }, function(res)
+    local svg = vim.fs.joinpath(tmp, vim.fn.fnamemodify(file, ":t:r") .. ".svg")
+    if res.code ~= 0 or not util.exists(svg) then
+      vim.fn.delete(tmp, "rf")
+      return util.error("lfd failed:\n" .. (res.stderr ~= "" and res.stderr or res.stdout or ""))
+    end
+    local data = util.read_file(svg)
+    vim.fn.delete(tmp, "rf")
+    if data and util.write_file(out, data) then
+      util.notify("Diagram written to " .. vim.fn.fnamemodify(out, ":~:."))
+    else
+      util.error("Could not write " .. out)
+    end
+  end)
+end
+
+function M.status()
+  local lines = {}
+  if state.server then
+    lines[#lines + 1] = "Viewer: " .. M.url()
+    lines[#lines + 1] = "Tabs:   " .. vim.tbl_count(state.viewers)
+    lines[#lines + 1] = "File:   " .. (state.uri and vim.fn.fnamemodify(vim.uri_to_fname(state.uri), ":~:.") or "-")
+  else
+    lines[#lines + 1] = "Viewer: not running"
+  end
+  local dir, current = require("lf.diagram.assets").find()
+  lines[#lines + 1] = "Assets: "
+    .. (dir and (vim.fn.fnamemodify(dir, ":~") .. (current and "" or " (outdated)")) or "not installed")
+  util.notify(table.concat(lines, "\n"))
+end
+
+return M

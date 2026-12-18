@@ -1,163 +1,145 @@
--- AST viewer for Lingua Franca
--- Displays the abstract syntax tree in S-expression format
+---@mod lf.ast Show the LF AST (S-expression) produced by the language server
+
+local lsp = require("lf.lsp")
+local util = require("lf.util")
 
 local M = {}
 
--- Get AST for the current buffer
-function M.get_ast()
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
-  if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
+--- Tokenize an S-expression into "(", ")" and atoms (strings kept intact).
+local function tokenize(s)
+  local tokens, i, n = {}, 1, #s
+  while i <= n do
+    local c = s:sub(i, i)
+    if c == "(" or c == ")" then
+      tokens[#tokens + 1] = c
+      i = i + 1
+    elseif c:match("%s") then
+      i = i + 1
+    elseif c == '"' then
+      local j = i + 1
+      while j <= n do
+        local cj = s:sub(j, j)
+        if cj == "\\" then
+          j = j + 2
+        elseif cj == '"' then
+          break
+        else
+          j = j + 1
+        end
+      end
+      tokens[#tokens + 1] = s:sub(i, j)
+      i = j + 1
+    else
+      local j = s:find("[%s()]", i) or n + 1
+      tokens[#tokens + 1] = s:sub(i, j - 1)
+      i = j
+    end
+  end
+  return tokens
+end
+
+local function parse(tokens)
+  local pos = 1
+  local function expr()
+    local t = tokens[pos]
+    pos = pos + 1
+    if t ~= "(" then
+      return t
+    end
+    local list = {}
+    while tokens[pos] and tokens[pos] ~= ")" do
+      list[#list + 1] = expr()
+    end
+    pos = pos + 1
+    return list
+  end
+  local out = {}
+  while pos <= #tokens do
+    out[#out + 1] = expr()
+  end
+  return out
+end
+
+local WIDTH = 80
+
+local function flat(node)
+  if type(node) ~= "table" then
+    return node
+  end
+  local parts = {}
+  for i, c in ipairs(node) do
+    parts[i] = flat(c)
+  end
+  return "(" .. table.concat(parts, " ") .. ")"
+end
+
+local function render(node, indent, lines)
+  local one = flat(node)
+  if type(node) ~= "table" or #one + #indent <= WIDTH then
+    lines[#lines + 1] = indent .. one
     return
   end
+  lines[#lines + 1] = indent .. "(" .. flat(node[1])
+  for i = 2, #node do
+    render(node[i], indent .. "  ", lines)
+  end
+  lines[#lines] = lines[#lines] .. ")"
+end
 
-  local uri = vim.uri_from_bufnr(0)
+--- Pretty-print an S-expression string into lines.
+---@param sexp string
+---@return string[]
+function M.format(sexp)
+  local lines = {}
+  for _, node in ipairs(parse(tokenize(sexp))) do
+    render(node, "", lines)
+  end
+  return lines
+end
 
-  -- The parser/ast endpoint expects just a string URI parameter
-  lsp.request("parser/ast", uri, function(err, result)
+---@param cb fun(ast: string)
+local function request(cb)
+  local bufnr = vim.api.nvim_get_current_buf()
+  local client = lsp.require_client(bufnr)
+  if not client then
+    return
+  end
+  client:request("parser/ast", vim.uri_from_bufnr(bufnr), function(err, result)
     if err then
-      vim.notify("Failed to get AST: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-      return
+      return util.error("Failed to get AST: " .. err.message)
     end
+    if type(result) ~= "string" or result == "" then
+      return util.warn("The server returned no AST.")
+    end
+    cb(result)
+  end, bufnr)
+end
 
-    -- The result is the AST string directly
-    if result and type(result) == "string" then
-      M.show_ast(result)
-    elseif result then
-      vim.notify("Unexpected AST format: " .. vim.inspect(result), vim.log.levels.WARN)
-    else
-      vim.notify("No AST returned from server", vim.log.levels.WARN)
-    end
+function M.show()
+  local name = vim.fn.expand("%:t")
+  request(function(ast)
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, M.format(ast))
+    vim.bo[buf].filetype = "lisp" -- S-expression highlighting
+    vim.bo[buf].modifiable = false
+    vim.bo[buf].bufhidden = "wipe"
+    pcall(vim.api.nvim_buf_set_name, buf, "lf-ast://" .. name)
+    vim.cmd("vsplit")
+    vim.api.nvim_win_set_buf(0, buf)
+    vim.wo.foldmethod = "indent"
+    vim.wo.foldlevel = 2
+    vim.keymap.set("n", "q", "<cmd>close<cr>", { buffer = buf, desc = "Close AST" })
   end)
 end
 
--- Format S-expression with indentation
-local function format_sexp(sexp, indent)
-  indent = indent or 0
-  local lines = {}
-  local line = ""
-  local in_string = false
-  local paren_depth = 0
-  local current_indent = indent
-
-  for i = 1, #sexp do
-    local char = sexp:sub(i, i)
-
-    if char == '"' and (i == 1 or sexp:sub(i - 1, i - 1) ~= "\\") then
-      in_string = not in_string
-      line = line .. char
-    elseif not in_string then
-      if char == "(" then
-        if paren_depth > 0 and #line > 0 then
-          table.insert(lines, string.rep("  ", current_indent) .. line)
-          line = ""
-        end
-        paren_depth = paren_depth + 1
-        current_indent = current_indent + 1
-        line = line .. char
-      elseif char == ")" then
-        if #line > 0 then
-          table.insert(lines, string.rep("  ", current_indent - 1) .. line .. char)
-          line = ""
-        else
-          if #lines > 0 then
-            lines[#lines] = lines[#lines] .. char
-          end
-        end
-        paren_depth = paren_depth - 1
-        current_indent = current_indent - 1
-      elseif char == " " and paren_depth > 0 then
-        if #line > 0 then
-          table.insert(lines, string.rep("  ", current_indent - 1) .. line)
-          line = ""
-        end
-      else
-        line = line .. char
-      end
+---@param path? string
+function M.export(path)
+  path = (path and path ~= "") and path or (vim.fn.expand("%:p:r") .. ".sexp")
+  request(function(ast)
+    if util.write_file(path, ast) then
+      util.notify("AST written to " .. vim.fn.fnamemodify(path, ":~:."))
     else
-      line = line .. char
-    end
-  end
-
-  if #line > 0 then
-    table.insert(lines, string.rep("  ", current_indent) .. line)
-  end
-
-  return table.concat(lines, "\n")
-end
-
--- Show AST in a split window
-function M.show_ast(ast_text)
-  -- Create a new buffer
-  local buf = vim.api.nvim_create_buf(false, true)
-
-  -- Set buffer options
-  vim.api.nvim_buf_set_option(buf, "buftype", "nofile")
-  vim.api.nvim_buf_set_option(buf, "bufhidden", "wipe")
-  vim.api.nvim_buf_set_option(buf, "swapfile", false)
-  vim.api.nvim_buf_set_option(buf, "filetype", "lisp")
-
-  -- Format the AST
-  local formatted = format_sexp(ast_text)
-  local lines = vim.split(formatted, "\n")
-
-  -- Set buffer content
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-
-  -- Make buffer read-only
-  vim.api.nvim_buf_set_option(buf, "modifiable", false)
-
-  -- Open in a vertical split
-  vim.cmd("vsplit")
-  local win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_buf(win, buf)
-
-  -- Set window options
-  vim.api.nvim_buf_set_name(buf, "LF AST: " .. vim.fn.expand("%:t"))
-
-  -- Add keybinding to close the window
-  vim.api.nvim_buf_set_keymap(buf, "n", "q", ":close<CR>", {
-    noremap = true,
-    silent = true,
-    desc = "Close AST window",
-  })
-
-  -- Enable folding
-  vim.api.nvim_win_set_option(win, "foldmethod", "indent")
-  vim.api.nvim_win_set_option(win, "foldlevel", 1)
-end
-
--- Export AST to file
-function M.export_ast(output_file)
-  local lsp = require("lf.lsp")
-  local client = lsp.get_client()
-  if not client then
-    vim.notify("LF Language Server not running", vim.log.levels.ERROR)
-    return
-  end
-
-  local uri = vim.uri_from_bufnr(0)
-
-  -- The parser/ast endpoint expects just a string URI parameter
-  lsp.request("parser/ast", uri, function(err, result)
-    if err then
-      vim.notify("Failed to get AST: " .. (err.message or vim.inspect(err)), vim.log.levels.ERROR)
-      return
-    end
-
-    if result and type(result) == "string" then
-      -- Write to file
-      local file = io.open(output_file, "w")
-      if file then
-        file:write(result)
-        file:close()
-        vim.notify("AST exported to: " .. output_file, vim.log.levels.INFO)
-      else
-        vim.notify("Failed to write AST to file: " .. output_file, vim.log.levels.ERROR)
-      end
-    else
-      vim.notify("No AST returned from server", vim.log.levels.WARN)
+      util.error("Could not write " .. path)
     end
   end)
 end

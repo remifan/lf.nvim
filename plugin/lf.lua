@@ -1,26 +1,45 @@
--- Plugin initialization for lf.nvim
--- This file is automatically loaded by Neovim
-
--- Prevent loading the plugin twice
+-- lf.nvim: Lingua Franca support. Everything here is cheap; modules load on demand.
 if vim.g.loaded_lf_nvim then
   return
 end
-vim.g.loaded_lf_nvim = 1
+vim.g.loaded_lf_nvim = true
 
--- Ensure minimum Neovim version
-if vim.fn.has("nvim-0.10.0") == 0 then
-  vim.notify("lf.nvim requires Neovim >= 0.10.0", vim.log.levels.ERROR)
+if vim.fn.has("nvim-0.11") == 0 then
+  vim.notify("lf.nvim requires Neovim >= 0.11", vim.log.levels.ERROR)
   return
 end
 
--- Register syntax highlighting commands (always available)
-vim.api.nvim_create_user_command("LFInfo", function()
-  require("lf_nvim").show_info()
-end, { desc = "Show lf.nvim configuration and target language" })
+-- `.ulf` files (LF >= 0.13) are Lingua Franca files without a mandatory target.
+vim.filetype.add({ extension = { lf = "lf", ulf = "lf" } })
 
-vim.api.nvim_create_user_command("LFDetectTarget", function()
-  require("lf_nvim").detect_target_language()
-end, { desc = "Manually detect target language from current buffer" })
+require("lf.commands").register()
 
--- The plugin will be set up by the user calling require("lf").setup()
--- LSP commands are registered in lua/lf/commands.lua when LSP is enabled
+-- Injection directive used by queries/lf/injections.scm. Registered eagerly so
+-- that LF trees parsed outside LF buffers (e.g. picker previews) work too.
+vim.treesitter.query.add_directive("lf-target-language!", function(_, _, source, _, metadata)
+  if type(source) == "number" then
+    metadata["injection.language"] = require("lf.treesitter").injection_language(source)
+  end
+end, { force = true, all = true })
+
+local group = vim.api.nvim_create_augroup("lf", { clear = true })
+
+vim.api.nvim_create_autocmd("LspProgress", {
+  group = group,
+  callback = function(ev)
+    local client = vim.lsp.get_client_by_id(ev.data.client_id)
+    if client and client.name == "lf_ls" then
+      require("lf.build").on_progress(ev)
+    end
+  end,
+})
+
+vim.api.nvim_create_autocmd("LspAttach", {
+  group = group,
+  callback = function(ev)
+    local client = vim.lsp.get_client_by_id(ev.data.client_id)
+    if client and client.name == "lf_ls" and package.loaded["lf.diagram"] then
+      require("lf.diagram").on_lsp_attach(client)
+    end
+  end,
+})

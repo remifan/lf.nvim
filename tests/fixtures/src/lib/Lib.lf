@@ -1,0 +1,8 @@
+target C
+
+reactor Lib {
+  input x: int
+}
+
+reactor Other {
+}

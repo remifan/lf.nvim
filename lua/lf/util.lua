@@ -1,0 +1,203 @@
+local M = {}
+
+M.REPO = "remifan/lf.nvim"
+M.ARTIFACTS_URL = "https://github.com/" .. M.REPO .. "/releases/download/artifacts"
+
+---@param msg string
+---@param level? integer
+function M.notify(msg, level)
+  vim.notify(msg, level or vim.log.levels.INFO, { title = "lf.nvim" })
+end
+
+function M.warn(msg)
+  M.notify(msg, vim.log.levels.WARN)
+end
+
+function M.error(msg)
+  M.notify(msg, vim.log.levels.ERROR)
+end
+
+local root ---@type string?
+--- Absolute path of the plugin checkout.
+function M.root()
+  if not root then
+    local source = vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p")
+    root = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(vim.fs.normalize(source))))
+  end
+  return root
+end
+
+--- Directory for files downloaded/built by the plugin.
+---@param sub? string
+function M.data_dir(sub)
+  local dir = vim.fs.joinpath(vim.fn.stdpath("data"), "lf.nvim", sub)
+  vim.fn.mkdir(dir, "p")
+  return dir
+end
+
+--- Run a command asynchronously; `on_exit` is called in the main loop.
+---@param cmd string[]
+---@param opts? vim.SystemOpts
+---@param on_exit fun(res: vim.SystemCompleted)
+function M.run(cmd, opts, on_exit)
+  local ok, err = pcall(vim.system, cmd, opts or {}, vim.schedule_wrap(on_exit))
+  if not ok then
+    vim.schedule(function()
+      on_exit({ code = -1, signal = 0, stdout = "", stderr = tostring(err) })
+    end)
+  end
+end
+
+--- Download `url` to `dest` atomically (via a temporary file).
+---@param url string
+---@param dest string
+---@param cb fun(err?: string)
+function M.download(url, dest, cb)
+  if vim.fn.executable("curl") == 0 then
+    return cb("curl is not installed")
+  end
+  local tmp = dest .. ".part"
+  M.run({ "curl", "-fsSL", "--retry", "2", "-o", tmp, url }, {}, function(res)
+    if res.code ~= 0 then
+      os.remove(tmp)
+      return cb(("download of %s failed: %s"):format(url, vim.trim(res.stderr or "")))
+    end
+    local ok, err = os.rename(tmp, dest)
+    cb(not ok and err or nil)
+  end)
+end
+
+---@param path string
+---@return string?
+function M.read_file(path)
+  local f = io.open(path, "rb")
+  if not f then
+    return nil
+  end
+  local data = f:read("*a")
+  f:close()
+  return data
+end
+
+---@param path string
+---@param data string
+---@return boolean
+function M.write_file(path, data)
+  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  local f = io.open(path, "wb")
+  if not f then
+    return false
+  end
+  f:write(data)
+  f:close()
+  return true
+end
+
+function M.exists(path)
+  return vim.uv.fs_stat(path) ~= nil
+end
+
+--- sha256 of the concatenated content of several files, i.e. the same as
+--- `cat FILES... | sha256sum` (used to match stamps published by CI).
+---@param paths string[]
+---@return string
+function M.hash_files(paths)
+  local parts = {}
+  for _, p in ipairs(paths) do
+    parts[#parts + 1] = M.read_file(p) or ""
+  end
+  return vim.fn.sha256(table.concat(parts))
+end
+
+--- Extract the version of an LSP jar file name, e.g. lsp-0.13.0-all.jar -> 0.13.0
+---@param path string
+---@return vim.Version?
+function M.jar_version(path)
+  local v = vim.fs.basename(path):match("^lsp%-(.-)%-all%.jar$")
+  return v and vim.version.parse(v, { strict = false }) or nil
+end
+
+--- Pick the newest jar out of a list of paths.
+---@param jars string[]
+---@return string?
+function M.newest_jar(jars)
+  table.sort(jars, function(a, b)
+    local va, vb = M.jar_version(a), M.jar_version(b)
+    if va and vb then
+      return va < vb
+    end
+    return a < b
+  end)
+  return jars[#jars]
+end
+
+--- Project root of an LF file: the directory holding Lingo.toml, or the parent
+--- of the enclosing `src` directory (LF convention), or the VCS root.
+---@param bufnr integer
+---@return string?
+function M.project_root(bufnr)
+  local name = vim.api.nvim_buf_get_name(bufnr)
+  if name == "" then
+    return nil
+  end
+  local lingo = vim.fs.root(bufnr, { "Lingo.toml" })
+  if lingo then
+    return lingo
+  end
+  for dir in vim.fs.parents(name) do
+    if vim.fs.basename(dir) == "src" then
+      return vim.fs.dirname(dir)
+    end
+  end
+  return vim.fs.root(bufnr, { ".git" }) or vim.fs.dirname(name)
+end
+
+--- Relative path from directory `from` to `to` (may contain `..`).
+---@param from string
+---@param to string
+---@return string
+function M.relative(from, to)
+  local a = vim.split(vim.fs.normalize(from), "/", { trimempty = true })
+  local b = vim.split(vim.fs.normalize(to), "/", { trimempty = true })
+  local i = 1
+  while a[i] and b[i] and a[i] == b[i] do
+    i = i + 1
+  end
+  local parts = {}
+  for _ = i, #a do
+    parts[#parts + 1] = ".."
+  end
+  for j = i, #b do
+    parts[#parts + 1] = b[j]
+  end
+  return table.concat(parts, "/")
+end
+
+--- Whether `bufnr` holds an LF file.
+function M.is_lf(bufnr)
+  return vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].filetype == "lf"
+end
+
+--- Open `path` (if needed) and place the cursor at an LSP position.
+---@param path string
+---@param pos? { line: integer, character: integer }
+function M.jump(path, pos)
+  local bufnr = vim.fn.bufadd(path)
+  -- Prefer a window already showing the buffer, then the current window.
+  local win = vim.fn.win_findbuf(bufnr)[1]
+  if win then
+    vim.api.nvim_set_current_win(win)
+  else
+    vim.cmd.edit(vim.fn.fnameescape(path))
+  end
+  if pos then
+    vim.bo[bufnr].buflisted = true
+    local line = math.min(pos.line + 1, vim.api.nvim_buf_line_count(bufnr))
+    local text = vim.api.nvim_buf_get_lines(bufnr, line - 1, line, false)[1] or ""
+    local col = vim.str_byteindex(text, "utf-16", math.min(pos.character, vim.str_utfindex(text, "utf-16")), false)
+    vim.api.nvim_win_set_cursor(0, { line, col })
+    vim.cmd("normal! zv")
+  end
+end
+
+return M
