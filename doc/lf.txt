@@ -118,6 +118,10 @@ translated automatically.
 :LFDiagramStatus                                            *:LFDiagramStatus*
     Open, close or inspect the interactive diagram, see |lf-diagram|.
 
+:LFDiagramSync [on|off]                                       *:LFDiagramSync*
+    Turn selecting the diagram element under the cursor on or off (toggle
+    without argument). Same as "Text Selects Diagram" in the viewer's sidebar.
+
 :LFDiagramExport [file]                                     *:LFDiagramExport*
     Export the diagram as SVG with `lfd` (default: next to the file).
 
@@ -179,11 +183,19 @@ for your own mappings. Progress is published as |LspProgress| events.
 KLighD diagram viewer (downloaded on first use). The browser talks to the
 language server through Neovim:
 
-  - clicking an element jumps to its source;
-  - with `diagram.sync_cursor`, the element under the cursor is selected;
+  - diagram → code: clicking an element jumps to its source and briefly
+    highlights it (|hl-LfDiagramJump|, linked to |hl-IncSearch|);
+  - code → diagram: the element under the cursor is selected and zoomed to
+    as the cursor moves. Off by default, as in VS Code; turn it on with the
+    sidebar's "Text Selects Diagram" checkbox, |:LFDiagramSync|, or
+    `diagram.sync_cursor = true`. The sidebar, the command and all open tabs
+    stay in sync;
   - the diagram follows the current LF buffer (`diagram.auto_update`) and
     updates when the file changes;
   - the options sidebar (synthesis and layout options) works.
+
+                                                            *hl-LfDiagramJump*
+LfDiagramJump   Flash of the element jumped to from the diagram.
 
 The server listens on `diagram.host` and accepts requests only for local host
 names and from its own origin. Over SSH forward the port: >sh

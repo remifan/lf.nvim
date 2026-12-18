@@ -2,10 +2,14 @@
 ---
 ---   browser (KLighD/Sprotty) ⇄ WebSocket ⇄ Neovim (this module) ⇄ LSP (diagram/accept)
 ---
---- Navigation is resolved by the language server itself: with the KLighD
---- preference `diagram.shouldSelectText` it answers element selections with
---- `diagram/openInTextEditor`, and with `diagram.shouldSelectDiagram` it selects
---- the diagram element under the cursor on `textDocument/documentHighlight`.
+--- Navigation is resolved by the language server itself, as in VS Code:
+---   diagram → code: with the KLighD preference `diagram.shouldSelectText` it
+---     answers element selections with `diagram/openInTextEditor`;
+---   code → diagram: with `diagram.shouldSelectDiagram` it selects (and zooms
+---     to) the element under the cursor on `textDocument/documentHighlight`.
+--- Both preferences are shown as checkboxes in the viewer's sidebar ("Diagram
+--- Selects Text", "Text Selects Diagram"); Neovim keeps them in sync between
+--- the sidebar, the language server and `:LFDiagramSync`.
 
 local config = require("lf.config")
 local util = require("lf.util")
@@ -16,6 +20,7 @@ local M = {}
 ---@field conn lf.ws.Conn
 ---@field client_id? string   Sprotty clientId of the browser tab
 ---@field uri? string         document shown in the tab
+---@field prefs_synced? boolean  the tab shows our navigation preferences
 
 local state = {
   server = nil, ---@type lf.ws.Server?
@@ -23,7 +28,17 @@ local state = {
   uri = nil, ---@type string?  document followed by the diagrams
   jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
   augroup = nil, ---@type integer?
+  prefs = nil, ---@type table<string, boolean>?  navigation preferences (see prefs())
+  cursor_timer = nil, ---@type uv.uv_timer_t?
+  last_sync = nil, ---@type string?  last position sent for code → diagram
 }
+
+local PREF_TEXT = "diagram.shouldSelectText" -- diagram → code
+local PREF_DIAGRAM = "diagram.shouldSelectDiagram" -- code → diagram
+local CURSOR_DEBOUNCE_MS = 200
+
+local ns = vim.api.nvim_create_namespace("lf.diagram")
+vim.api.nvim_set_hl(0, "LfDiagramJump", { default = true, link = "IncSearch" })
 
 --- Append a message to stdpath("log")/lf-diagram.log when vim.g.lf_diagram_debug is set.
 local function trace(direction, payload)
@@ -57,24 +72,72 @@ local function lsp_client()
   return require("lf.lsp").get_client()
 end
 
---- Navigation preferences are owned by lf.nvim (click-to-source is always on,
---- cursor sync follows `diagram.sync_cursor`).
-local function pinned_preferences(prefs)
-  prefs = type(prefs) == "table" and prefs or {}
-  prefs["diagram.shouldSelectText"] = true
-  prefs["diagram.shouldSelectDiagram"] = config.diagram.sync_cursor
-  return prefs
+--- Current navigation preferences; code → diagram starts from `diagram.sync_cursor`.
+local function prefs()
+  if not state.prefs then
+    state.prefs = { [PREF_TEXT] = true, [PREF_DIAGRAM] = config.diagram.sync_cursor == true }
+  end
+  return state.prefs
 end
 
-local function send_preferences(client)
-  trace("→server preferences", pinned_preferences())
-  client:notify("keith/preferences/setPreferences", pinned_preferences())
+---@param extra? table other KLighD preferences to send along
+local function send_preferences(client, extra)
+  local params = vim.tbl_extend("force", type(extra) == "table" and extra or {}, prefs())
+  trace("→server preferences", params)
+  client:notify("keith/preferences/setPreferences", params)
 end
 
 ---@param viewer lf.diagram.Viewer
 ---@param action table
 local function send_to_viewer(viewer, action)
   state.server:send(viewer.conn, vim.json.encode({ clientId = viewer.client_id, action = action }))
+end
+
+--- Show our navigation preferences in the tab's sidebar.
+---@param viewer lf.diagram.Viewer
+local function push_preferences(viewer)
+  if viewer.client_id then
+    local p = prefs()
+    send_to_viewer(viewer, {
+      kind = "setPreferences",
+      options = { { id = PREF_TEXT, value = p[PREF_TEXT] }, { id = PREF_DIAGRAM, value = p[PREF_DIAGRAM] } },
+    })
+  end
+end
+
+local setup_cursor_sync -- defined below
+
+--- Navigation preferences changed (sidebar or :LFDiagramSync): update everything else.
+---@param origin? lf.diagram.Viewer  tab the change came from
+local function preferences_changed(origin)
+  setup_cursor_sync()
+  for _, v in pairs(state.viewers) do
+    if v ~= origin then
+      push_preferences(v)
+    end
+  end
+end
+
+--- A tab reported its preferences (on load, and whenever a sidebar checkbox changes).
+--- Until a tab shows our values, its reports are its own stale defaults and are ignored.
+---@param viewer lf.diagram.Viewer
+---@param params table
+local function on_viewer_preferences(viewer, params)
+  local p = prefs()
+  if viewer.prefs_synced then
+    local changed = false
+    for _, key in ipairs({ PREF_TEXT, PREF_DIAGRAM }) do
+      if type(params[key]) == "boolean" and params[key] ~= p[key] then
+        p[key] = params[key]
+        changed = true
+      end
+    end
+    if changed then
+      preferences_changed(viewer)
+    end
+  elseif params[PREF_TEXT] == p[PREF_TEXT] and params[PREF_DIAGRAM] == p[PREF_DIAGRAM] then
+    viewer.prefs_synced = true
+  end
 end
 
 --- Ask every open tab to request its model again (it will get `state.uri`).
@@ -104,20 +167,22 @@ local function on_browser_message(conn, text)
   if type(msg.method) == "string" then
     local client = lsp_client()
     if client and vim.startswith(msg.method, "keith/") then
-      local params = msg.params
-      if msg.method == "keith/preferences/setPreferences" then
-        params = pinned_preferences(params)
+      if msg.method == "keith/preferences/setPreferences" and type(msg.params) == "table" then
+        on_viewer_preferences(viewer, msg.params)
+        send_preferences(client, msg.params)
+      else
+        trace("→server " .. msg.method, msg.params)
+        client:notify(msg.method, msg.params)
       end
-      trace("→server " .. msg.method, params)
-      client:notify(msg.method, params)
     end
     return
   end
   if type(msg.action) ~= "table" then
     return
   end
-  if type(msg.clientId) == "string" then
+  if type(msg.clientId) == "string" and msg.clientId ~= viewer.client_id then
     viewer.client_id = msg.clientId
+    push_preferences(viewer)
   end
 
   local client = lsp_client()
@@ -166,10 +231,35 @@ function M.on_open_in_editor(message)
   if not loc or not loc.uri then
     return
   end
-  util.jump(vim.uri_to_fname(loc.uri), loc.range and loc.range.start)
+  local bufnr = util.jump(vim.uri_to_fname(loc.uri), loc.range and loc.range.start)
   vim.cmd("normal! zz")
   local pos = vim.api.nvim_win_get_cursor(0)
-  state.jumped_to = { buf = vim.api.nvim_get_current_buf(), row = pos[1], col = pos[2] }
+  state.jumped_to = { buf = bufnr, row = pos[1], col = pos[2] }
+  if loc.range then
+    M.flash(bufnr, loc.range)
+  end
+end
+
+--- Briefly highlight an LSP range (the definition of a clicked element).
+---@param bufnr integer
+---@param range { start: { line: integer, character: integer }, ["end"]: { line: integer, character: integer } }
+function M.flash(bufnr, range)
+  vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+  local s, e = range.start, range["end"] or range.start
+  local last = vim.api.nvim_buf_line_count(bufnr) - 1
+  for line = s.line, math.min(e.line, last) do
+    local text = vim.api.nvim_buf_get_lines(bufnr, line, line + 1, false)[1] or ""
+    local from = line == s.line and util.byte_col(text, s.character) or 0
+    local to = line == e.line and util.byte_col(text, e.character) or #text
+    if to > from then
+      vim.api.nvim_buf_set_extmark(bufnr, ns, line, from, { end_col = to, hl_group = "LfDiagramJump", priority = 200 })
+    end
+  end
+  vim.defer_fn(function()
+    if vim.api.nvim_buf_is_valid(bufnr) then
+      vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
+    end
+  end, 800)
 end
 
 function M.on_client_exit()
@@ -204,21 +294,56 @@ local function follow(bufnr)
   end
 end
 
+--- Code → diagram: the server selects the element under the cursor when asked
+--- for document highlights (like VS Code does on every cursor move).
 local function sync_cursor(bufnr)
-  if vim.tbl_isempty(state.viewers) or not util.is_lf(bufnr) then
+  if vim.tbl_isempty(state.viewers) or not util.is_lf(bufnr) or vim.api.nvim_get_current_buf() ~= bufnr then
     return
   end
-  -- Don't echo a selection that came from the diagram back to it.
   local pos, j = vim.api.nvim_win_get_cursor(0), state.jumped_to
+  -- Don't echo a selection that came from the diagram back to it.
   if j and j.buf == bufnr and j.row == pos[1] and j.col == pos[2] then
     return
   end
   state.jumped_to = nil
+  local key = ("%d:%d:%d:%d"):format(bufnr, vim.b[bufnr].changedtick, pos[1], pos[2])
+  if key == state.last_sync then
+    return
+  end
+  state.last_sync = key
   local client = require("lf.lsp").get_client(bufnr)
   if client then
     local params = vim.lsp.util.make_position_params(0, client.offset_encoding)
     client:request("textDocument/documentHighlight", params, function() end, bufnr)
   end
+end
+
+local cursor_group = vim.api.nvim_create_augroup("lf.diagram.cursor", { clear = true })
+
+--- (Un)register cursor tracking according to the preferences.
+function setup_cursor_sync()
+  vim.api.nvim_clear_autocmds({ group = cursor_group })
+  if state.cursor_timer then
+    state.cursor_timer:stop()
+  end
+  state.last_sync = nil
+  if not (state.server and prefs()[PREF_DIAGRAM]) then
+    return
+  end
+  state.cursor_timer = state.cursor_timer or vim.uv.new_timer()
+  vim.api.nvim_create_autocmd("CursorMoved", {
+    group = cursor_group,
+    callback = function(ev)
+      state.cursor_timer:stop()
+      state.cursor_timer:start(
+        CURSOR_DEBOUNCE_MS,
+        0,
+        vim.schedule_wrap(function()
+          sync_cursor(ev.buf)
+        end)
+      )
+    end,
+  })
 end
 
 local function setup_autocmds()
@@ -231,14 +356,7 @@ local function setup_autocmds()
       end,
     })
   end
-  if config.diagram.sync_cursor then
-    vim.api.nvim_create_autocmd("CursorHold", {
-      group = state.augroup,
-      callback = function(ev)
-        sync_cursor(ev.buf)
-      end,
-    })
-  end
+  setup_cursor_sync()
 end
 
 ---------------------------------------------------------------------------
@@ -337,6 +455,25 @@ function M.close()
     vim.api.nvim_del_augroup_by_id(state.augroup)
     state.augroup = nil
   end
+  setup_cursor_sync()
+end
+
+--- Turn code → diagram selection on or off (toggle when `on` is nil).
+---@param on? boolean
+function M.set_sync(on)
+  local p = prefs()
+  if on == nil then
+    on = not p[PREF_DIAGRAM]
+  end
+  if p[PREF_DIAGRAM] ~= on then
+    p[PREF_DIAGRAM] = on
+    preferences_changed()
+    local client = state.server and lsp_client()
+    if client then
+      send_preferences(client)
+    end
+  end
+  util.notify("Text selects diagram: " .. (on and "on" or "off"))
 end
 
 function M.toggle()
@@ -395,6 +532,10 @@ function M.status()
     lines[#lines + 1] = "Viewer: " .. M.url()
     lines[#lines + 1] = "Tabs:   " .. vim.tbl_count(state.viewers)
     lines[#lines + 1] = "File:   " .. (state.uri and vim.fn.fnamemodify(vim.uri_to_fname(state.uri), ":~:.") or "-")
+    lines[#lines + 1] = ("Sync:   diagram → text %s, text → diagram %s"):format(
+      prefs()[PREF_TEXT] and "on" or "off",
+      prefs()[PREF_DIAGRAM] and "on" or "off"
+    )
   else
     lines[#lines + 1] = "Viewer: not running"
   end

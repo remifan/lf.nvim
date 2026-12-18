@@ -52,7 +52,8 @@ local defaults = {
     no_browser = true,
     -- Follow the current LF buffer in open diagrams.
     auto_update = true,
-    -- Select (and zoom to) the diagram element under the cursor on CursorHold.
+    -- Select (and zoom to) the diagram element under the cursor as it moves
+    -- (initial state; toggle with :LFDiagramSync or the viewer's sidebar).
     sync_cursor = false,
   },
 

@@ -100,6 +100,19 @@ function M.register()
   cmd("LFDiagramToggle", function()
     D().toggle()
   end, { desc = "Toggle the diagram viewer" })
+  cmd("LFDiagramSync", function(o)
+    local arg = o.args
+    if arg ~= "" and arg ~= "on" and arg ~= "off" then
+      return require("lf.util").error("Usage: :LFDiagramSync [on|off]")
+    end
+    require("lf.diagram").set_sync(arg == "" and nil or arg == "on")
+  end, {
+    nargs = "?",
+    complete = function()
+      return { "on", "off" }
+    end,
+    desc = "Toggle selecting the diagram element under the cursor",
+  })
   cmd("LFDiagramStatus", function()
     D().status()
   end, { desc = "Show diagram viewer status" })

@@ -181,6 +181,14 @@ end
 --- Open `path` (if needed) and place the cursor at an LSP position.
 ---@param path string
 ---@param pos? { line: integer, character: integer }
+--- Byte column of an LSP (UTF-16) character offset in `text`.
+---@param text string
+---@param character integer
+function M.byte_col(text, character)
+  return vim.str_byteindex(text, "utf-16", math.min(character, vim.str_utfindex(text, "utf-16")), false)
+end
+
+---@return integer bufnr
 function M.jump(path, pos)
   local bufnr = vim.fn.bufadd(path)
   -- Prefer a window already showing the buffer, then the current window.
@@ -194,10 +202,11 @@ function M.jump(path, pos)
     vim.bo[bufnr].buflisted = true
     local line = math.min(pos.line + 1, vim.api.nvim_buf_line_count(bufnr))
     local text = vim.api.nvim_buf_get_lines(bufnr, line - 1, line, false)[1] or ""
-    local col = vim.str_byteindex(text, "utf-16", math.min(pos.character, vim.str_utfindex(text, "utf-16")), false)
+    local col = M.byte_col(text, pos.character)
     vim.api.nvim_win_set_cursor(0, { line, col })
     vim.cmd("normal! zv")
   end
+  return bufnr
 end
 
 return M

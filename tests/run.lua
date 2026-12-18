@@ -300,6 +300,26 @@ test("library files are discovered", function()
   eq(vim.fs.basename(files[1].path), "Lib.lf")
 end)
 
+test("diagram: sync toggle and jump flash work without a viewer", function()
+  local D = require("lf.diagram")
+  vim.cmd("LFDiagramSync on")
+  assert(messages[#messages]:find("on$"), messages[#messages])
+  vim.cmd("LFDiagramSync")
+  assert(messages[#messages]:find("off$"), messages[#messages])
+  open(fixtures .. "/Hello.lf")
+  -- Line 15 is `reactor Sink {`; flash the word as an LSP (UTF-16) range.
+  local line = vim.api.nvim_buf_get_lines(0, 14, 15, false)[1]
+  local s = line:find("Sink", 1, true)
+  assert(s, line)
+  D.flash(0, { start = { line = 14, character = s - 1 }, ["end"] = { line = 14, character = s + 3 } })
+  local ns = vim.api.nvim_get_namespaces()["lf.diagram"]
+  local marks = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
+  eq(#marks, 1)
+  eq({ marks[1][3], marks[1][4].end_col }, { s - 1, s + 3 })
+  vim.wait(1200)
+  eq(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}), 0, "flash cleared")
+end)
+
 test("health check runs", function()
   vim.cmd("checkhealth lf")
   local text

@@ -72,7 +72,7 @@ require("lf").setup({
     port = 8765,                -- 0 picks a free port
     no_browser = true,          -- only print the URL (set false to open the browser)
     auto_update = true,         -- diagrams follow the current LF buffer
-    sync_cursor = false,        -- select the diagram element under the cursor
+    sync_cursor = false,        -- select the diagram element under the cursor (:LFDiagramSync)
   },
   keymaps = {                   -- buffer-local; false disables a mapping
     build = "<leader>lb",
@@ -98,6 +98,7 @@ still accepted. Override the code-block language of a single buffer with
 | `:LFValidate` | Validate the buffer without generating code |
 | `:LFCancel` | Cancel the running build |
 | `:LFDiagram` / `:LFDiagramClose` / `:LFDiagramToggle` | Open or close the interactive diagram |
+| `:LFDiagramSync [on\|off]` | Toggle selecting the diagram element under the cursor |
 | `:LFDiagramStatus` | Show diagram server status and URL |
 | `:LFDiagramExport [file.svg]` | Export the diagram to SVG (needs `lfd`) |
 | `:LFLibrary` | Browse reactors in `src/lib` and installed packages, jump to them |
@@ -130,8 +131,11 @@ To build it yourself: `./gradlew :lsp:shadowJar` in a
 sidecar process) and serves the KLighD diagram viewer to your browser, which
 talks to the language server through Neovim:
 
-- clicking an element jumps to its definition in Neovim;
-- with `diagram.sync_cursor`, moving the cursor selects the matching element;
+- **diagram → code:** clicking an element jumps to its definition and briefly
+  highlights it;
+- **code → diagram:** moving the cursor selects (and zooms to) the matching
+  element. Like in VS Code this is off by default: tick *Text Selects Diagram*
+  in the viewer's sidebar, run `:LFDiagramSync`, or set `diagram.sync_cursor`;
 - the diagram follows the LF buffer you are editing and refreshes on save;
 - synthesis and layout options in the viewer's sidebar work as in VS Code.
 
