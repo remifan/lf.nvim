@@ -214,8 +214,9 @@ function Chrome:_metrics(size)
 end
 
 ---@param size { width: integer, height: integer }
-function Chrome:resize(size)
-  self:send("Emulation.setDeviceMetricsOverride", self:_metrics(size))
+---@param cb? fun(err: any, result: any) once the page has the new size
+function Chrome:resize(size, cb)
+  self:send("Emulation.setDeviceMetricsOverride", self:_metrics(size), cb)
 end
 
 --- Close the browser (killed if it does not exit promptly).

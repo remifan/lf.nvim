@@ -22,6 +22,13 @@ local STREAM_BYTES_PER_MS = 1000
 -- Inline images are sent once more when the picture has been still this long,
 -- in case the last one was cut short on the way.
 local SETTLE_MS = 1500
+-- In tmux: how soon after an image update to check that tmux did not drop it
+-- (it does when the terminal falls behind), and the longest wait between
+-- attempts while it keeps doing so.
+local DISCARD_CHECK_MS = 300
+local DISCARD_CHECK_MAX_MS = 5000
+-- After a resize: when to grab the page at its new size.
+local RESIZE_SNAPSHOT_MS = 150
 local DEFAULT_CELL = { 8, 16 }
 
 -- Hide the page header: the window shows the diagram only.
@@ -61,9 +68,13 @@ local state = {
   cost = 0, -- bytes written for the last image update
   timer = nil, ---@type uv.uv_timer_t?
   settle = nil, ---@type uv.uv_timer_t?
+  check = nil, ---@type uv.uv_timer_t?
+  discarded = nil, ---@type integer?  bytes tmux had dropped when last checked
+  check_ms = DISCARD_CHECK_MS,
   pressed = nil, ---@type { count: integer, moved: boolean }?
   clicked_at = nil, ---@type integer?  time of the last mouse click (ns)
   double_at = nil, ---@type integer?  time of the last double-click (ns)
+  dragged_at = nil, ---@type integer?  time of the last mouse drag (ns)
   closing = false,
 }
 
@@ -100,8 +111,49 @@ end
 -- Image
 ---------------------------------------------------------------------------
 
+local draw, watch_discards
+
+local function set_highlight()
+  local hl = kitty.highlight(state.id)
+  -- An explicit background, the same whether the window is focused or not
+  -- (NormalNC): otherwise every focus change redraws all the cells, which is
+  -- slow through tmux and over SSH.
+  local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
+  hl.bg, hl.ctermbg = normal.bg, normal.ctermbg
+  vim.api.nvim_set_hl(0, HL, hl)
+end
+
+--- After an image update in tmux, check whether tmux dropped it, and send the
+--- picture again if so (backing off while that keeps happening).
+function watch_discards()
+  if not state.discarded then
+    return
+  end
+  state.check = state.check or vim.uv.new_timer()
+  if state.check:is_active() then
+    return
+  end
+  state.check:start(state.check_ms, 0, function()
+    kitty.tmux_discarded(vim.schedule_wrap(function(bytes)
+      if not (bytes and state.discarded) then
+        return
+      end
+      local lost = bytes > state.discarded
+      state.discarded = bytes
+      if not lost then
+        state.check_ms = DISCARD_CHECK_MS
+      elseif valid_win() and state.frame then
+        state.check_ms = math.min(state.check_ms * 2, DISCARD_CHECK_MAX_MS)
+        kitty.delete(state.id)
+        state.sent = nil
+        draw(true)
+      end
+    end))
+  end)
+end
+
 ---@param force? boolean send even if the terminal already has this frame
-local function draw(force)
+function draw(force)
   if not (state.frame and state.grid and valid_win()) then
     return
   end
@@ -112,7 +164,22 @@ local function draw(force)
   end
   state.sent = key
   state.drawn = vim.uv.now()
+  local old = state.id
+  if not kitty.placed(old, state.frame, g.cols, g.rows) then
+    -- A new transmission. Under a new id: the placeholders carry the id as
+    -- their colour, so changing it makes Neovim draw them again once the
+    -- image is there. kitty does not go back to cells drawn before their
+    -- image arrived (or under the image this one replaces): they stay blank.
+    repeat
+      state.id = kitty.new_id()
+    until state.id ~= old
+  end
   state.cost = kitty.show(state.id, state.frame, g.cols, g.rows) or 0
+  if state.id ~= old then
+    set_highlight()
+    kitty.delete(old)
+  end
+  watch_discards()
   if state.cost > 4096 and not force then
     state.settle = state.settle or vim.uv.new_timer()
     state.settle:start(
@@ -171,16 +238,6 @@ local function on_event(method, params)
   end
 end
 
-local function set_highlight()
-  local hl = kitty.highlight(state.id)
-  -- An explicit background, the same whether the window is focused or not
-  -- (NormalNC): otherwise every focus change redraws all the cells, which is
-  -- slow through tmux and over SSH.
-  local normal = vim.api.nvim_get_hl(0, { name = "Normal", link = false })
-  hl.bg, hl.ctermbg = normal.bg, normal.ctermbg
-  vim.api.nvim_set_hl(0, HL, hl)
-end
-
 ---------------------------------------------------------------------------
 -- Layout
 ---------------------------------------------------------------------------
@@ -221,7 +278,11 @@ local function layout(force)
     vim.fn.winrestview({ topline = 1, leftcol = 0 })
   end)
   if state.chrome then
-    state.chrome:resize({ width = state.grid.width, height = state.grid.height })
+    -- The screencast does not always send a frame for a new size alone: take
+    -- one once the page has had a moment to lay itself out again.
+    state.chrome:resize({ width = state.grid.width, height = state.grid.height }, function()
+      vim.defer_fn(snapshot, RESIZE_SNAPSHOT_MS)
+    end)
   end
   draw() -- the old frame, scaled, until the page repaints
 end
@@ -546,6 +607,7 @@ local function on_key(key, typed)
     press(row, col, 2)
   elseif kind == "drag" then
     p.moved, p.row, p.col = true, row, col
+    state.dragged_at = vim.uv.hrtime()
     mouse_event("mouseMoved", row, col, { button = "left", buttons = 1 })
   elseif kind == "release" then
     release(row, col)
@@ -688,6 +750,8 @@ function M.show(mode, url, cb)
     M.hide()
   end
   state.id = state.id or kitty.new_id()
+  state.discarded = kitty.tmux_discarded()
+  state.check_ms = DISCARD_CHECK_MS
   set_highlight()
   open_window(mode)
   setup_autocmds()
@@ -721,6 +785,9 @@ function M.hide()
   state.win = nil
   if state.settle then
     state.settle:stop()
+  end
+  if state.check then
+    state.check:stop()
   end
   if state.id then
     kitty.delete(state.id)
@@ -772,18 +839,27 @@ function M.after_jump()
     vim.api.nvim_set_current_win(state.win)
     return
   end
-  -- The jump answers the first click of a double-click too: wait out the
-  -- double-click time, and keep the float if it was one (expand/collapse).
+  -- The jump answers a press (the page selects on mouse-down): it may be the
+  -- first click of a double-click (expand/collapse) or the start of a drag
+  -- (pan). Wait out the double-click time and the release, and keep the
+  -- float in those cases.
   if not M.clicked_recently(2) then
     return M.hide() -- clicked with the keyboard
   end
   vim.api.nvim_set_current_win(state.win)
-  vim.defer_fn(function()
-    local double = state.double_at and state.double_at >= state.clicked_at
-    if not double and valid_win() and state.mode == "float" then
+  local function decide()
+    if not (valid_win() and state.mode == "float") then
+      return
+    end
+    if state.pressed then
+      return vim.defer_fn(decide, 50)
+    end
+    local since = state.clicked_at or 0
+    if (state.double_at or 0) < since and (state.dragged_at or 0) < since then
       M.hide()
     end
-  end, vim.o.mousetime)
+  end
+  vim.defer_fn(decide, vim.o.mousetime)
 end
 
 --- Whether the view was clicked with the mouse within `n` × 'mousetime'.

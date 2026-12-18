@@ -155,6 +155,31 @@ function M.tmux_wrap(seq)
   return "\027Ptmux;" .. seq:gsub("\027", "\027\027") .. "\027\\"
 end
 
+--- Bytes tmux has thrown away so far because the terminal could not keep up
+--- (nil outside tmux). tmux then redraws the panes from their text, but the
+--- images in those bytes are lost.
+---@param cb? fun(bytes: integer?) asynchronous if given
+---@return integer? bytes
+function M.tmux_discarded(cb)
+  if not vim.env.TMUX then
+    return cb and cb(nil) or nil
+  end
+  local cmd = { "tmux", "display-message", "-p", "#{client_discarded}" }
+  local function parse(r)
+    return r.code == 0 and tonumber(vim.trim(r.stdout or "")) or nil
+  end
+  if cb then
+    local ok = pcall(vim.system, cmd, { text = true }, function(r)
+      cb(parse(r))
+    end)
+    return ok and nil or cb(nil)
+  end
+  local ok, r = pcall(function()
+    return vim.system(cmd, { text = true }):wait(1000)
+  end)
+  return ok and parse(r) or nil
+end
+
 --- Write raw escape sequences to the terminal(s) of the attached UIs.
 ---@param seqs string[]
 ---@return integer bytes
@@ -295,6 +320,22 @@ local images = {} ---@type table<integer, { cols: integer, rows: integer, w: int
 ---@param cols integer
 ---@param rows integer
 ---@return integer bytes written to the terminal
+--- Whether the terminal already shows image `id` at this size, so that a
+--- frame of this size replaces its pixels without a new transmission.
+---@param id integer
+---@param png_b64 string
+---@param cols integer
+---@param rows integer
+---@return boolean
+function M.placed(id, png_b64, cols, rows)
+  local img = images[id]
+  if not img or img.cols ~= cols or img.rows ~= rows then
+    return false
+  end
+  local w, h = png_size(png_b64)
+  return img.w == w and img.h == h
+end
+
 function M.show(id, png_b64, cols, rows)
   if #vim.api.nvim_list_uis() == 0 then
     return 0
@@ -302,15 +343,7 @@ function M.show(id, png_b64, cols, rows)
   local w, h = png_size(png_b64)
   local img = images[id]
   local seqs
-  if
-    img
-    and detected
-    and detected.name == "kitty"
-    and img.cols == cols
-    and img.rows == rows
-    and img.w == w
-    and img.h == h
-  then
+  if detected and detected.name == "kitty" and M.placed(id, png_b64, cols, rows) then
     -- draw into the frame not on screen, then flip to it
     local target = img.current == 1 and 2 or 1
     local new = target > img.frames

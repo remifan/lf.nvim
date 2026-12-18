@@ -681,8 +681,8 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end
   local kitty = require("lf.diagram.kitty")
   local view = require("lf.diagram.view")
-  local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete }
-  local shown = {}
+  local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete, placed = kitty.placed }
+  local shown, placed, deleted = {}, {}, {}
   kitty.detect = function()
     return true, "test"
   end
@@ -691,8 +691,15 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end
   kitty.show = function(id, data, cols, rows)
     shown[#shown + 1] = { id = id, bytes = #data, cols = cols, rows = rows }
+    placed[id] = { cols, rows }
   end
-  kitty.delete = function() end
+  kitty.placed = function(id, _, cols, rows)
+    return placed[id] ~= nil and placed[id][1] == cols and placed[id][2] == rows
+  end
+  kitty.delete = function(id)
+    deleted[#deleted + 1] = id
+    placed[id] = nil
+  end
 
   -- A page that reports mouse events and its user agent over the WebSocket.
   local dir = tmp .. "/page"
@@ -737,6 +744,8 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(events[1], { load = true, header = "none", w = cols * 10, h = rows * 20 }, "page sized to the window, header hidden")
   assert(agents[1]:find(view.UA_TAG, 1, true), "user agent tagged: " .. tostring(agents[1]))
   eq({ shown[#shown].cols, shown[#shown].rows }, { cols, rows }, "image covers the window")
+  local first = shown[#shown].id
+  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, first, "placeholders carry the image id")
   local buf = vim.api.nvim_win_get_buf(win)
   eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
   eq(vim.bo[buf].filetype, "lfdiagram")
@@ -774,6 +783,12 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
     return #shown > n
   end, 50)
   assert(#shown > n, "float redrawn")
+  -- kitty leaves placeholders drawn before their image blank: a new
+  -- transmission goes under a new id, so that they are drawn again.
+  local id = shown[#shown].id
+  assert(id ~= first, "a new transmission uses a new id")
+  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, id, "placeholders follow the new id")
+  assert(vim.tbl_contains(deleted, first), "the old image is deleted")
   view.focus_code()
   eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
   view.stop()
