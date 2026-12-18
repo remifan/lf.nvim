@@ -49,7 +49,7 @@ jobs:
 
       - name: Fetch upstream Xtext grammar
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/lf-lang/lingua-franca/${{ steps.resolve.outputs.version }}/core/src/main/java/org/lflang/LinguaFranca.xtext" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://raw.githubusercontent.com/lf-lang/lingua-franca/${{ steps.resolve.outputs.version }}/core/src/main/java/org/lflang/LinguaFranca.xtext" \
             -o "$RUNNER_TEMP/LinguaFranca.xtext"
 
       # A new release is validated even when the grammar is unchanged: new

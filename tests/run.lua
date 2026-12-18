@@ -735,9 +735,11 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end)
   assert(view.is_visible(), "split opened")
   eq(vim.api.nvim_get_current_win(), code_win, "focus stays in the code window")
-  vim.wait(20000, function()
+  -- Chrome's first start (new profile) can be slow on CI runners.
+  vim.wait(60000, function()
     return err ~= false and #events > 0 and #shown > 0
   end, 50)
+  assert(err ~= false, "browser did not start within 60 s")
   eq(err, nil, "browser started")
   local win = view.window()
   local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
