@@ -43,10 +43,18 @@ local PREF_DIAGRAM = "diagram.shouldSelectDiagram" -- code → diagram
 local CURSOR_DEBOUNCE_MS = 200
 
 local ns = vim.api.nvim_create_namespace("lf.diagram")
--- After a jump from the diagram, the selection is cleared this much later
--- (long enough to see what was clicked).
-local DESELECT_MS = 400
-vim.api.nvim_set_hl(0, "LfDiagramJump", { default = true, link = "IncSearch" })
+local FLASH_MS = 1500 -- how long the code of a clicked element stays highlighted
+
+-- The code of a clicked element: a selection-like background that shows in
+-- any colour scheme (re-linked after :colorscheme, which clears it).
+local function define_highlights()
+  vim.api.nvim_set_hl(0, "LfDiagramJump", { default = true, link = "Visual" })
+end
+define_highlights()
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("lf.diagram.highlights", { clear = true }),
+  callback = define_highlights,
+})
 
 --- Append a message to stdpath("log")/lf-diagram.log when vim.g.lf_diagram_debug is set.
 local function trace(direction, payload)
@@ -117,16 +125,15 @@ local function track_selection(viewer, action)
   end
 end
 
---- Clear the selection in every tab and on the server. The server answers
---- only selection *changes* with a jump to code, so without this clicking the
---- element that was clicked last would do nothing.
+--- Forget the selection on the server (the tabs keep showing it). The server
+--- answers only selection *changes* with a jump to code, so without this
+--- clicking the element that was clicked last would do nothing.
 local function clear_selections()
   local client = lsp_client()
   for _, v in pairs(state.viewers) do
     local ids = vim.tbl_keys(v.selected or {})
     if v.client_id and #ids > 0 then
       v.selected = {}
-      send_to_viewer(v, { kind = "allSelected", select = false })
       if client then
         local msg = {
           clientId = v.client_id,
@@ -306,14 +313,17 @@ function M.on_open_in_editor(message)
   if from_view then
     view.after_jump()
   end
-  -- once the click has shown, so that clicking the same element jumps again
-  vim.defer_fn(clear_selections, DESELECT_MS)
+  clear_selections()
 end
 
 --- Briefly highlight an LSP range (the definition of a clicked element).
 ---@param bufnr integer
 ---@param range { start: { line: integer, character: integer }, ["end"]: { line: integer, character: integer } }
+local flashes = 0
+
 function M.flash(bufnr, range)
+  flashes = flashes + 1
+  local this = flashes
   vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
   local s, e = range.start, range["end"] or range.start
   local last = vim.api.nvim_buf_line_count(bufnr) - 1
@@ -326,10 +336,10 @@ function M.flash(bufnr, range)
     end
   end
   vim.defer_fn(function()
-    if vim.api.nvim_buf_is_valid(bufnr) then
+    if this == flashes and vim.api.nvim_buf_is_valid(bufnr) then -- not if a newer flash took over
       vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
     end
-  end, 800)
+  end, FLASH_MS)
 end
 
 function M.on_client_exit()

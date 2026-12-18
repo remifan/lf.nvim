@@ -196,7 +196,8 @@ KLighD diagram viewer (downloaded on first use). The browser talks to the
 language server through Neovim:
 
   - diagram → code: clicking an element jumps to its source and briefly
-    highlights it (|hl-LfDiagramJump|, linked to |hl-IncSearch|);
+    highlights it (|hl-LfDiagramJump|, linked to |hl-Visual|). Clicking the
+    same element again jumps again;
   - code → diagram: the element under the cursor is selected and zoomed to
     as the cursor moves. Off by default, as in VS Code; turn it on with the
     sidebar's "Text Selects Diagram" checkbox, |:LFDiagramSync|, or

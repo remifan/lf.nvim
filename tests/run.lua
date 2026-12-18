@@ -316,11 +316,13 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   local marks = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
   eq(#marks, 1)
   eq({ marks[1][3], marks[1][4].end_col }, { s - 1, s + 3 })
-  vim.wait(1200)
+  vim.wait(1800)
   eq(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}), 0, "flash cleared")
+  vim.cmd("colorscheme default") -- clears all highlight groups
+  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramJump" }).link, "Visual", "flash highlight survives :colorscheme")
 end)
 
-test("diagram: after a jump the selection is cleared, so a re-click jumps again", function()
+test("diagram: after a jump the server forgets the selection, so a re-click jumps again", function()
   local D = require("lf.diagram")
   local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
   local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure }
@@ -378,11 +380,10 @@ test("diagram: after a jump the selection is cleared, so a re-click jumps again"
       clientId = "c1",
       action = { kind = "elementSelected", selectedElementsIDs = {}, deselectedElementsIDs = { "a" } },
     })
-    assert(vim.wait(2000, function()
-      return vim.iter(tab.frames):any(function(f)
-        return f:find('"allSelected"', 1, true) ~= nil
-      end)
-    end), "tab told to deselect")
+    vim.wait(300)
+    assert(not vim.iter(tab.frames):any(function(f)
+      return f:find("Selected", 1, true) ~= nil
+    end), "the tab keeps showing what was clicked")
 
     -- a selection made by the server (code → diagram) is cleared as well
     D.on_server_action({ clientId = "c1", action = { kind = "elementSelected", selectedElementsIDs = { "b" }, deselectedElementsIDs = {} } })
