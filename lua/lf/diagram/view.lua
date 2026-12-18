@@ -475,6 +475,11 @@ function M._set_keymaps(buf)
     page_action({ kind = "lf/refresh" })
   end)
   map("q", M.hide)
+  -- The key that shows the diagram from the code hides it again.
+  local toggle = type(config.keymaps) == "table" and config.keymaps.diagram
+  if type(toggle) == "string" and toggle ~= "" then
+    map(toggle, M.hide, { desc = "LF: hide the diagram" })
+  end
   map("<Esc>", function()
     if state.mode == "float" then
       M.hide()

@@ -34,6 +34,8 @@ local state = {
   jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
   jumping = false, -- inside a jump from the diagram
   pending_jump = nil, ---@type uv.uv_timer_t?  jump to a file not loaded yet, after a click
+  last_display = nil, ---@type string?  display used last (:LFDiagram without argument reuses it)
+  reveal = nil, ---@type { bufnr: integer, params: table, at: integer }?  to select once a model arrives
   opened = nil, ---@type string?  file opened by a diagram click: entering it keeps the diagram
   augroup = nil, ---@type integer?
   prefs = nil, ---@type table<string, boolean>?  navigation preferences (see prefs())
@@ -278,6 +280,27 @@ end
 ---------------------------------------------------------------------------
 
 --- `diagram/accept` notification from the language server.
+--- Select (and zoom to) the diagram element at a code position, once: the
+--- server does this for document highlights while "text selects diagram" is
+--- on, so it is turned on for this request only.
+---@param r { bufnr: integer, params: table }
+local function reveal(r)
+  local client = lsp_client()
+  if not client or not vim.api.nvim_buf_is_valid(r.bufnr) then
+    return
+  end
+  local on = vim.tbl_extend("force", prefs(), { [PREF_DIAGRAM] = true })
+  trace("→server reveal", r.params)
+  client:notify("keith/preferences/setPreferences", on)
+  client:request("textDocument/documentHighlight", r.params, function()
+    if not prefs()[PREF_DIAGRAM] then
+      send_preferences(client)
+    end
+  end, r.bufnr)
+end
+
+local REVEAL_WAIT_MS = 10000 -- give up on a pending reveal after this long
+
 function M.on_server_action(message)
   trace("←server", message)
   if not state.server or type(message) ~= "table" then
@@ -290,6 +313,16 @@ function M.on_server_action(message)
         track_selection(v, message.action) -- code → diagram selects too
       end
       state.server:send(v.conn, text)
+    end
+  end
+  local kind = type(message.action) == "table" and message.action.kind
+  local r = state.reveal
+  if r and (kind == "setModel" or kind == "updateModel") then
+    state.reveal = nil
+    if (vim.uv.hrtime() - r.at) / 1e6 < REVEAL_WAIT_MS then
+      vim.defer_fn(function()
+        reveal(r)
+      end, 100)
     end
   end
 end
@@ -541,11 +574,13 @@ local function display(mode)
   return mode
 end
 
---- Open the diagram of the current file (starting the viewer if needed).
----@param mode? "browser"|"split"|"float"  default: `diagram.display`
+--- Open the diagram of the current file (starting the viewer if needed) and
+--- select the element under the cursor.
+---@param mode? "browser"|"split"|"float"  default: the display used last, else `diagram.display`
 function M.open(mode)
   local bufnr = vim.api.nvim_get_current_buf()
-  if not util.is_lf(bufnr) and state.uri and vim.bo[bufnr].filetype == "lfdiagram" then
+  local from_code = util.is_lf(bufnr)
+  if not from_code and state.uri and vim.bo[bufnr].filetype == "lfdiagram" then
     bufnr = vim.uri_to_bufnr(state.uri) -- from the diagram window: keep its file
   end
   if not util.is_lf(bufnr) then
@@ -555,24 +590,43 @@ function M.open(mode)
   if not client then
     return
   end
-  local where = display(mode)
+  local where = display((mode and mode ~= "") and mode or state.last_display)
   if not where then
     return
   end
+  state.last_display = where
   local uri_changed = state.uri ~= vim.uri_from_bufnr(bufnr)
   state.uri = vim.uri_from_bufnr(bufnr)
   state.opened = nil
+  local target = from_code
+    and { bufnr = bufnr, params = vim.lsp.util.make_position_params(0, client.offset_encoding or "utf-16"), at = vim.uv.hrtime() }
+  --- Select the element under the cursor now, or once the model arrives.
+  local function select_target(later)
+    if target then
+      if later then
+        state.reveal = target
+      else
+        reveal(target)
+      end
+    end
+  end
 
   local function show()
     send_preferences(client)
     local url = M.url()
     if where ~= "browser" then
-      require("lf.diagram.view").show(where, url)
+      local view = require("lf.diagram.view")
+      local loaded = view.is_running()
+        and vim.iter(vim.tbl_values(state.viewers)):any(function(v)
+          return v.uri == state.uri and v.client_id ~= nil
+        end)
+      view.show(where, url)
       if uri_changed then
         refresh_all()
       end
-      return
+      return select_target(uri_changed or not loaded)
     end
+    select_target(true)
     if vim.tbl_isempty(state.viewers) then
       if config.diagram.no_browser then
         util.notify("Diagram viewer: " .. url)

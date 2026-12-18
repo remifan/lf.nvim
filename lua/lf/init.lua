@@ -28,7 +28,7 @@ local function set_keymaps(bufnr, keymaps)
     build = { "<cmd>LFBuild<cr>", "LF: build" },
     run = { "<cmd>LFRun<cr>", "LF: build and run" },
     validate = { "<cmd>LFValidate<cr>", "LF: validate" },
-    diagram = { "<cmd>LFDiagram<cr>", "LF: open diagram" },
+    diagram = { "<cmd>LFDiagram<cr>", "LF: show the diagram at the cursor" },
     library = { "<cmd>LFLibrary<cr>", "LF: reactor library" },
     show_ast = { "<cmd>LFShowAST<cr>", "LF: show AST" },
   }

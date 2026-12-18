@@ -121,8 +121,10 @@ translated automatically.
 
 :LFDiagram [browser|split|float]                                  *:LFDiagram*
 :LFDiagramOpen [browser|split|float]                          *:LFDiagramOpen*
-    Open the interactive diagram, in the browser or inside Neovim (default:
-    `diagram.display`), see |lf-diagram|.
+    Open the interactive diagram of the current file, in the browser or
+    inside Neovim (default: the display used last, else `diagram.display`),
+    and select the element under the cursor, see |lf-diagram|. Mapped to
+    `<leader>ld` in LF buffers (`keymaps.diagram`).
 
 :LFDiagramClose                                              *:LFDiagramClose*
 :LFDiagramToggle                                            *:LFDiagramToggle*
@@ -247,6 +249,10 @@ LF file you switch to, or the current one with |:LFDiagram|. Hiding the
 window (`q`, |:LFDiagramToggle|) keeps the page loaded, so it reopens at once;
 |:LFDiagramClose| stops the browser.
 
+`<leader>ld` (|:LFDiagram|) in the code brings the diagram back where it was
+last shown, on the current file, with the element under the cursor selected
+and zoomed to; in the diagram the same key hides it.
+
 Mouse: click, double-click, drag (pan) and wheel (zoom) work as in the
 browser, also when another window has the focus. Keys in the window (the
 cursor is the pointer, it hovers what it is on):
@@ -257,7 +263,8 @@ cursor is the pointer, it hovers what it is on):
     H J K L     pan
     =           fit the diagram to the window
     r           reload the diagram
-    q           hide the window (<Esc> too, in the float)
+    q           hide the window (<Esc> too, in the float; `keymaps.diagram`
+                too, <leader>ld by default)
     g?          show these keys
 
 The window's buffer has the filetype `lfdiagram`. Clicks are mapped to the

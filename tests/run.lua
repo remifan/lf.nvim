@@ -483,6 +483,70 @@ test("diagram: a click that opens another file keeps the diagram (double-click e
   assert(ok, err)
 end)
 
+test("diagram: :LFDiagram selects the element under the cursor once the model is there", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure }
+  local sent = {}
+  local fake = {
+    offset_encoding = "utf-16",
+    notify = function(_, method, params)
+      sent[#sent + 1] = { method = method, params = vim.deepcopy(params) }
+    end,
+    request = function(_, method, params, cb)
+      sent[#sent + 1] = { method = method, params = params }
+      vim.schedule(function()
+        cb(nil, {})
+      end)
+    end,
+  }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  config.setup({ diagram = { port = 0, no_browser = true } })
+  local ok, err = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    vim.api.nvim_win_set_cursor(0, { 15, 2 })
+    D.open("browser")
+    local function highlights()
+      return vim.tbl_filter(function(m)
+        return m.method == "textDocument/documentHighlight"
+      end, sent)
+    end
+    vim.wait(200)
+    eq(#highlights(), 0, "waits for the model")
+    D.on_server_action({ clientId = "c1", action = { kind = "setModel" } })
+    assert(vim.wait(1000, function()
+      return #highlights() == 1
+    end), "selects once the model arrives")
+    eq(highlights()[1].params.position, { line = 14, character = 2 })
+    local prefs = vim.tbl_filter(function(m)
+      return m.method == "keith/preferences/setPreferences"
+    end, sent)
+    eq(prefs[#prefs - 1].params["diagram.shouldSelectDiagram"], true, "selection turned on for the request")
+    assert(vim.wait(1000, function()
+      local p = vim.tbl_filter(function(m)
+        return m.method == "keith/preferences/setPreferences"
+      end, sent)
+      return p[#p].params["diagram.shouldSelectDiagram"] == false
+    end), "and off again after it")
+    D.on_server_action({ clientId = "c1", action = { kind = "updateModel" } })
+    vim.wait(300)
+    eq(#highlights(), 1, "only once")
+  end)
+  D.close()
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  config.setup({})
+  assert(ok, err)
+end)
+
 ---------------------------------------------------------------------------
 -- Diagrams inside Neovim (kitty graphics + headless Chrome)
 ---------------------------------------------------------------------------
