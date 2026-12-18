@@ -25,6 +25,7 @@ local M = {}
 ---@field uri? string         document shown in the tab
 ---@field prefs_synced? boolean  the tab shows our navigation preferences
 ---@field embedded? boolean    the tab is the headless page of lf.diagram.view
+---@field selected? table<string, true>  ids selected in the tab, as the server sees them
 
 local state = {
   server = nil, ---@type lf.ws.Server?
@@ -42,6 +43,9 @@ local PREF_DIAGRAM = "diagram.shouldSelectDiagram" -- code → diagram
 local CURSOR_DEBOUNCE_MS = 200
 
 local ns = vim.api.nvim_create_namespace("lf.diagram")
+-- After a jump from the diagram, the selection is cleared this much later
+-- (long enough to see what was clicked).
+local DESELECT_MS = 400
 vim.api.nvim_set_hl(0, "LfDiagramJump", { default = true, link = "IncSearch" })
 
 --- Append a message to stdpath("log")/lf-diagram.log when vim.g.lf_diagram_debug is set.
@@ -95,6 +99,44 @@ end
 ---@param action table
 local function send_to_viewer(viewer, action)
   state.server:send(viewer.conn, vim.json.encode({ clientId = viewer.client_id, action = action }))
+end
+
+--- Keep `viewer.selected` in step with `elementSelected` actions either way.
+---@param viewer lf.diagram.Viewer
+---@param action table
+local function track_selection(viewer, action)
+  if action.kind ~= "elementSelected" then
+    return
+  end
+  viewer.selected = viewer.selected or {}
+  for _, id in ipairs(type(action.deselectedElementsIDs) == "table" and action.deselectedElementsIDs or {}) do
+    viewer.selected[id] = nil
+  end
+  for _, id in ipairs(type(action.selectedElementsIDs) == "table" and action.selectedElementsIDs or {}) do
+    viewer.selected[id] = true
+  end
+end
+
+--- Clear the selection in every tab and on the server. The server answers
+--- only selection *changes* with a jump to code, so without this clicking the
+--- element that was clicked last would do nothing.
+local function clear_selections()
+  local client = lsp_client()
+  for _, v in pairs(state.viewers) do
+    local ids = vim.tbl_keys(v.selected or {})
+    if v.client_id and #ids > 0 then
+      v.selected = {}
+      send_to_viewer(v, { kind = "allSelected", select = false })
+      if client then
+        local msg = {
+          clientId = v.client_id,
+          action = { kind = "elementSelected", selectedElementsIDs = {}, deselectedElementsIDs = ids },
+        }
+        trace("→server (deselect)", msg)
+        client:notify("diagram/accept", msg)
+      end
+    end
+  end
 end
 
 --- Show our navigation preferences in the tab's sidebar.
@@ -205,6 +247,7 @@ local function on_browser_message(conn, text)
   end
 
   local action = msg.action
+  track_selection(viewer, action)
   if action.kind == "requestModel" then
     if not state.uri then
       return send_to_viewer(viewer, { kind = "lf/status", level = "error", message = "No Lingua Franca file open" })
@@ -233,6 +276,9 @@ function M.on_server_action(message)
   local text = vim.json.encode(message)
   for _, v in pairs(state.viewers) do
     if v.client_id == message.clientId then
+      if type(message.action) == "table" then
+        track_selection(v, message.action) -- code → diagram selects too
+      end
       state.server:send(v.conn, text)
     end
   end
@@ -260,6 +306,8 @@ function M.on_open_in_editor(message)
   if from_view then
     view.after_jump()
   end
+  -- once the click has shown, so that clicking the same element jumps again
+  vim.defer_fn(clear_selections, DESELECT_MS)
 end
 
 --- Briefly highlight an LSP range (the definition of a clicked element).

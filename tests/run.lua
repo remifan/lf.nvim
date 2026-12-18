@@ -320,6 +320,89 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   eq(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}), 0, "flash cleared")
 end)
 
+test("diagram: after a jump the selection is cleared, so a re-click jumps again", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure }
+  local sent = {}
+  local fake = {
+    notify = function(_, method, params)
+      sent[#sent + 1] = { method = method, params = params }
+    end,
+  }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  config.setup({ diagram = { port = 0 } })
+  local ok, err = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    D.open("browser")
+    local port = tonumber(D.url():match(":(%d+)"))
+    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port })
+    vim.wait(3000, function()
+      return tab.status ~= nil
+    end)
+    eq(tab.status, "101")
+    local function deselects()
+      return vim.tbl_filter(function(m)
+        return m.method == "diagram/accept" and #m.params.action.selectedElementsIDs == 0
+      end, vim.tbl_filter(function(m)
+        return m.params and m.params.action and m.params.action.kind == "elementSelected"
+      end, sent))
+    end
+    local function jump()
+      D.on_open_in_editor({ location = { uri = vim.uri_from_bufnr(0), range = { start = { line = 14, character = 0 } } } })
+    end
+
+    -- the tab selects "a" (a click); the server answers with a jump
+    tab.send(vim.json.encode({
+      clientId = "c1",
+      action = { kind = "elementSelected", selectedElementsIDs = { "a" }, deselectedElementsIDs = {} },
+    }))
+    vim.wait(2000, function()
+      return #sent > 0 and sent[#sent].params and sent[#sent].params.clientId == "c1"
+    end)
+    jump()
+    eq(vim.fn.line("."), 15, "jumped")
+    assert(vim.wait(2000, function()
+      return #deselects() == 1
+    end), "server told about the deselection")
+    eq(deselects()[1].params, {
+      clientId = "c1",
+      action = { kind = "elementSelected", selectedElementsIDs = {}, deselectedElementsIDs = { "a" } },
+    })
+    assert(vim.wait(2000, function()
+      return vim.iter(tab.frames):any(function(f)
+        return f:find('"allSelected"', 1, true) ~= nil
+      end)
+    end), "tab told to deselect")
+
+    -- a selection made by the server (code → diagram) is cleared as well
+    D.on_server_action({ clientId = "c1", action = { kind = "elementSelected", selectedElementsIDs = { "b" }, deselectedElementsIDs = {} } })
+    jump()
+    assert(vim.wait(2000, function()
+      return #deselects() == 2
+    end))
+    eq(deselects()[2].params.action.deselectedElementsIDs, { "b" })
+    -- nothing selected: nothing to clear
+    jump()
+    vim.wait(700)
+    eq(#deselects(), 2)
+    tab.close()
+  end)
+  D.close()
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  config.setup({})
+  assert(ok, err)
+end)
+
 ---------------------------------------------------------------------------
 -- Diagrams inside Neovim (kitty graphics + headless Chrome)
 ---------------------------------------------------------------------------
@@ -367,6 +450,7 @@ test("kitty: frames swap without blanking; file transfer", function()
   vim.api.nvim_ui_send = function(data)
     out[#out + 1] = data
   end
+  local original = package.loaded["lf.diagram.kitty"]
   package.loaded["lf.diagram.kitty"] = nil
   local kitty = require("lf.diagram.kitty")
   local config = require("lf.config")
@@ -424,7 +508,7 @@ test("kitty: frames swap without blanking; file transfer", function()
   for k, v in pairs(env) do
     vim.env[k] = v ~= vim.NIL and v or nil
   end
-  package.loaded["lf.diagram.kitty"] = nil
+  package.loaded["lf.diagram.kitty"] = original -- modules holding it keep working
   config.setup({})
   assert(ok, err)
 end)
