@@ -6,37 +6,41 @@ on:
     paths:
       - "tree-sitter-lf/src/**"
       - "tree-sitter-lf/grammar.js"
-      - "tree-sitter-lf/queries/**"
+      - "queries/**"
+      - ".github/workflows/build-treesitter.yml"
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             artifact: treesitter-linux-x64.so
-            compile: cc -shared -o treesitter-linux-x64.so -fPIC -O2 -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: cc -shared -fPIC -Os -o treesitter-linux-x64.so -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
           - os: ubuntu-24.04-arm
             artifact: treesitter-linux-arm64.so
-            compile: cc -shared -o treesitter-linux-arm64.so -fPIC -O2 -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: cc -shared -fPIC -Os -o treesitter-linux-arm64.so -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
           - os: macos-latest
             artifact: treesitter-darwin-x64.so
-            compile: cc -shared -o treesitter-darwin-x64.so -fPIC -O2 -target x86_64-apple-macos11 -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: cc -shared -fPIC -Os -target x86_64-apple-macos11 -o treesitter-darwin-x64.so -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
           - os: macos-latest
             artifact: treesitter-darwin-arm64.so
-            compile: cc -shared -o treesitter-darwin-arm64.so -fPIC -O2 -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: cc -shared -fPIC -Os -o treesitter-darwin-arm64.so -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
           - os: windows-latest
             artifact: treesitter-win-x64.dll
-            compile: gcc -shared -o treesitter-win-x64.dll -O2 -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: gcc -shared -Os -o treesitter-win-x64.dll -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
           - os: windows-latest
             artifact: treesitter-win-arm64.dll
             setup: choco install llvm --params "'/InstallAllUsers'" -y
-            compile: clang -shared -o treesitter-win-arm64.dll -O2 --target=aarch64-pc-windows-msvc -I./tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
+            compile: clang -shared -Os --target=aarch64-pc-windows-msvc -o treesitter-win-arm64.dll -I tree-sitter-lf/src tree-sitter-lf/src/parser.c tree-sitter-lf/src/scanner.c
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup toolchain
         if: matrix.setup
@@ -45,8 +49,7 @@ jobs:
       - name: Compile parser
         run: ${{ matrix.compile }}
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.artifact }}
@@ -55,54 +58,24 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Package queries
-        run: cd tree-sitter-lf/queries && zip -r ../../queries.zip .
-
-      - name: Download all build artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
-      - name: Ensure artifacts release exists
+      # The plugin compares this stamp with its own grammar to decide whether a
+      # pre-built parser matches the installed plugin version (lua/lf/treesitter.lua).
+      - name: Stamp and package queries
+        run: |
+          cat tree-sitter-lf/grammar.js tree-sitter-lf/src/scanner.c | sha256sum | cut -d' ' -f1 > artifacts/treesitter.stamp
+          # queries.zip is kept for plugin versions that predate queries/lf/
+          (cd queries/lf && zip -r ../../artifacts/queries.zip .)
+
+      - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view artifacts --repo "${{ github.repository }}" > /dev/null 2>&1 || \
-          gh release create artifacts --repo "${{ github.repository }}" \
-            --title "Pre-built artifacts" \
-            --notes "Pre-built LSP server and tree-sitter parser for lf.nvim.
-          These artifacts are built and published automatically by GitHub Actions.
-
-          Install in Neovim:
-          \`\`\`vim
-          :LFLspInstall
-          :LFTSInstall
-          \`\`\`"
-
-      - name: Upload to artifacts release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload artifacts \
-            artifacts/* queries.zip \
-            --repo "${{ github.repository }}" --clobber
-
-      - name: Update release title and notes
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          lf_ver=$(cat .lf-upstream-version 2>/dev/null || echo "unknown")
-          gh release edit artifacts --repo "${{ github.repository }}" \
-            --title "Artifacts for LF ${lf_ver}" \
-            --notes "Pre-built LSP server and tree-sitter parser for lf.nvim.
-          These artifacts are built and published automatically by GitHub Actions.
-
-          Install in Neovim:
-          \`\`\`vim
-          :LFLspInstall
-          :LFTSInstall
-          \`\`\`"
+          .github/scripts/ensure-release.sh
+          gh release upload artifacts artifacts/* --repo "$GITHUB_REPOSITORY" --clobber

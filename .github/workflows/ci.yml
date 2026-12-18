@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Keep in sync with .github/workflows/sync-grammar.yml
+  TREE_SITTER_CLI: "0.25.10"
+  TREE_SITTER_ABI: "14"
+
+jobs:
+  grammar:
+    name: Grammar is reproducible and parses upstream tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: Regenerate from the anchored upstream grammar
+        run: |
+          version=$(cat .lf-upstream-version)
+          curl -fsSL "https://raw.githubusercontent.com/lf-lang/lingua-franca/$version/core/src/main/java/org/lflang/LinguaFranca.xtext" \
+            -o "$RUNNER_TEMP/LinguaFranca.xtext"
+          echo "$(cat .xtext-grammar-sha256)  $RUNNER_TEMP/LinguaFranca.xtext" | sha256sum -c -
+          python -m xtext2ts --xtext "$RUNNER_TEMP/LinguaFranca.xtext" --output tree-sitter-lf/grammar.js
+          (cd tree-sitter-lf && npx --yes "tree-sitter-cli@$TREE_SITTER_CLI" generate --abi "$TREE_SITTER_ABI")
+          git diff --stat --exit-code -- tree-sitter-lf || {
+            echo "::error::grammar.js/src are out of date: run xtext2ts and tree-sitter generate (see README)"; exit 1; }
+
+      - name: Parse upstream test programs
+        run: |
+          git clone --depth 1 --branch "$(cat .lf-upstream-version)" --filter=blob:none --sparse \
+            https://github.com/lf-lang/lingua-franca.git "$RUNNER_TEMP/lingua-franca"
+          git -C "$RUNNER_TEMP/lingua-franca" sparse-checkout set test
+          cd tree-sitter-lf
+          find "$RUNNER_TEMP/lingua-franca/test" \( -name '*.lf' -o -name '*.ulf' \) -print0 \
+            | xargs -0 npx --yes "tree-sitter-cli@$TREE_SITTER_CLI" parse --quiet
+
+  neovim:
+    name: Neovim ${{ matrix.version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [v0.11.0, stable, nightly]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Neovim
+        run: |
+          curl -fsSL "https://github.com/neovim/neovim/releases/download/${{ matrix.version }}/nvim-linux-x86_64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+      - name: Run tests
+        run: nvim --version | head -1 && nvim --headless -u NONE -i NONE -l tests/run.lua
+
+  viewer:
+    name: Diagram viewer builds
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: html/package-lock.json
+      - working-directory: html
+        run: npm ci --no-audit --no-fund && npm run build

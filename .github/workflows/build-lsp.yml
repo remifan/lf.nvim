@@ -2,13 +2,17 @@ name: Build LF LSP Server
 
 on:
   schedule:
-    - cron: "0 0 * * 1"  # Weekly on Monday
+    - cron: "0 0 * * 1" # Weekly on Monday
   workflow_dispatch:
     inputs:
       lf_version:
-        description: "Lingua Franca release tag (e.g. v0.11.0). Leave empty to auto-detect latest."
+        description: "Lingua Franca release tag (e.g. v0.13.0). Leave empty for the latest release."
         required: false
         type: string
+
+permissions:
+  contents: write
+  actions: write
 
 jobs:
   check:
@@ -22,82 +26,65 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.lf_version }}
         run: |
-          if [ -n "${{ inputs.lf_version }}" ]; then
-            version="${{ inputs.lf_version }}"
-          else
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
             version=$(gh api repos/lf-lang/lingua-franca/releases \
               --jq '[.[] | select(.tag_name != "nightly" and .prerelease == false)][0].tag_name')
           fi
-
           jar_name="lsp-${version#v}-all.jar"
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "jar_name=$jar_name" >> "$GITHUB_OUTPUT"
 
-          # Check if this jar already exists in the artifacts release
-          existing=$(gh release view artifacts --repo "${{ github.repository }}" --json assets \
-            --jq ".assets[].name" 2>/dev/null || true)
-          if echo "$existing" | grep -qF "$jar_name"; then
-            echo "Asset $jar_name already exists, skipping."
+          existing=$(gh release view artifacts --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
+          if echo "$existing" | grep -qxF "$jar_name"; then
+            echo "$jar_name already published, skipping."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Asset $jar_name not found, will build."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # Scheduled workflows are disabled after 60 days without repository
+      # activity; re-enabling through the API resets that timer.
+      - name: Keep schedule alive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build-lsp.yml/enable" || true
 
   build:
     needs: check
     if: needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+
       - name: Checkout lingua-franca at release tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: lf-lang/lingua-franca
           ref: ${{ needs.check.outputs.version }}
           submodules: recursive
+          path: lingua-franca
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
       - name: Build LSP shadow jar
+        working-directory: lingua-franca
         run: ./gradlew :lsp:shadowJar
 
-      - name: Rename jar
-        run: cp lsp/build/libs/lsp-*-all.jar "${{ needs.check.outputs.jar_name }}"
+      - name: Smoke test
+        run: |
+          jar=$(ls lingua-franca/lsp/build/libs/lsp-*-all.jar | head -1)
+          cp "$jar" "${{ needs.check.outputs.jar_name }}"
+          unzip -l "${{ needs.check.outputs.jar_name }}" | grep -q 'org/lflang/diagram/lsp/LanguageDiagramServer.class'
 
-      - name: Ensure artifacts release exists
+      - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release view artifacts --repo "${{ github.repository }}" > /dev/null 2>&1 || \
-          gh release create artifacts --repo "${{ github.repository }}" \
-            --title "Pre-built artifacts" \
-            --notes "Pre-built LSP server and tree-sitter parser for lf.nvim.
-          These artifacts are built and published automatically by GitHub Actions.
-
-          Install in Neovim:
-          \`\`\`vim
-          :LFLspInstall
-          :LFTSInstall
-          \`\`\`"
-
-      - name: Upload jar to artifacts release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release upload artifacts "${{ needs.check.outputs.jar_name }}" \
-            --repo "${{ github.repository }}" --clobber
-
-      - name: Update release title
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LSP_VERSION: ${{ needs.check.outputs.version }}
-        run: |
-          lf_ver=$(gh api repos/${{ github.repository }}/contents/.lf-upstream-version \
-            --jq '.content' 2>/dev/null | base64 -d | tr -d '\n' || echo "unknown")
-          gh release edit artifacts --repo "${{ github.repository }}" \
-            --title "Artifacts for LF ${lf_ver}"
+          .github/scripts/ensure-release.sh
+          gh release upload artifacts "${{ needs.check.outputs.jar_name }}" --repo "$GITHUB_REPOSITORY" --clobber

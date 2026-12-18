@@ -2,139 +2,126 @@ name: Sync Tree-sitter Grammar
 
 on:
   schedule:
-    - cron: "0 6 * * 1"  # Weekly on Monday at 6 AM UTC
+    - cron: "0 6 * * 1" # Weekly on Monday at 6 AM UTC
   workflow_dispatch:
     inputs:
       lf_version:
-        description: "LF release tag (e.g. v0.11.0). Leave empty for latest."
+        description: "LF release tag (e.g. v0.13.0). Leave empty for the latest release."
         required: false
         type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  # Keep in sync with .github/workflows/ci.yml
+  TREE_SITTER_CLI: "0.25.10"
+  TREE_SITTER_ABI: "14"
 
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout lf.nvim
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      # Scheduled workflows are disabled after 60 days without repository
+      # activity; re-enabling through the API resets that timer.
+      - name: Keep schedule alive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-grammar.yml/enable" || true
 
       - name: Resolve LF version
         id: resolve
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_VERSION: ${{ inputs.lf_version }}
         run: |
-          if [ -n "${{ inputs.lf_version }}" ]; then
-            version="${{ inputs.lf_version }}"
-          else
+          version="$INPUT_VERSION"
+          if [ -z "$version" ]; then
             version=$(gh api repos/lf-lang/lingua-franca/releases \
               --jq '[.[] | select(.tag_name != "nightly" and .prerelease == false)][0].tag_name')
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "Resolved LF version: $version"
+          echo "Resolved LF version: $version (anchored: $(cat .lf-upstream-version))"
 
       - name: Fetch upstream Xtext grammar
         run: |
-          curl -fSL "https://raw.githubusercontent.com/lf-lang/lingua-franca/${{ steps.resolve.outputs.version }}/core/src/main/java/org/lflang/LinguaFranca.xtext" \
-            -o /tmp/LinguaFranca.xtext
+          curl -fsSL "https://raw.githubusercontent.com/lf-lang/lingua-franca/${{ steps.resolve.outputs.version }}/core/src/main/java/org/lflang/LinguaFranca.xtext" \
+            -o "$RUNNER_TEMP/LinguaFranca.xtext"
 
-      - name: Check if grammar changed
+      # A new release is validated even when the grammar is unchanged: new
+      # upstream test programs can expose gaps in the tree-sitter grammar.
+      - name: Check for changes
         id: check
         run: |
-          new_hash=$(sha256sum /tmp/LinguaFranca.xtext | cut -d' ' -f1)
-          if [ -f .xtext-grammar-sha256 ]; then
-            old_hash=$(cat .xtext-grammar-sha256)
-          else
-            old_hash=""
-          fi
-
-          if [ "$new_hash" = "$old_hash" ]; then
-            echo "Grammar unchanged, skipping."
+          new_hash=$(sha256sum "$RUNNER_TEMP/LinguaFranca.xtext" | cut -d' ' -f1)
+          if [ "$new_hash" = "$(cat .xtext-grammar-sha256)" ] && \
+             [ "${{ steps.resolve.outputs.version }}" = "$(cat .lf-upstream-version)" ]; then
+            echo "Up to date."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Grammar changed ($old_hash -> $new_hash)."
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "$new_hash" > .xtext-grammar-sha256
             echo "${{ steps.resolve.outputs.version }}" > .lf-upstream-version
           fi
 
-      - name: Set up Python
+      - uses: actions/setup-python@v7
         if: steps.check.outputs.changed == 'true'
-        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Set up Node.js
+      - uses: actions/setup-node@v7
         if: steps.check.outputs.changed == 'true'
-        uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: 22
 
-      - name: Install tree-sitter CLI
-        if: steps.check.outputs.changed == 'true'
-        run: npm install -g tree-sitter-cli
-
-      - name: Generate grammar.js
+      - name: Regenerate grammar and parser
         if: steps.check.outputs.changed == 'true'
         run: |
-          python -m xtext2ts \
-            --xtext /tmp/LinguaFranca.xtext \
-            --output tree-sitter-lf/grammar.js
+          python -m xtext2ts --xtext "$RUNNER_TEMP/LinguaFranca.xtext" --output tree-sitter-lf/grammar.js
+          cd tree-sitter-lf
+          npx --yes "tree-sitter-cli@$TREE_SITTER_CLI" generate --abi "$TREE_SITTER_ABI"
 
-      - name: Generate parser
-        if: steps.check.outputs.changed == 'true'
-        run: cd tree-sitter-lf && tree-sitter generate
-
-      # actions/checkout rejects paths outside the workspace, and checking out
-      # inside it would get committed by create-pull-request, so clone to /tmp.
-      - name: Checkout upstream test files at anchored version
+      - name: Fetch upstream test programs
         if: steps.check.outputs.changed == 'true'
         run: |
-          git clone --depth 1 --branch "${{ steps.resolve.outputs.version }}" \
-            --filter=blob:none --sparse \
-            https://github.com/lf-lang/lingua-franca.git /tmp/lingua-franca
-          git -C /tmp/lingua-franca sparse-checkout set test
+          git clone --depth 1 --branch "${{ steps.resolve.outputs.version }}" --filter=blob:none --sparse \
+            https://github.com/lf-lang/lingua-franca.git "$RUNNER_TEMP/lingua-franca"
+          git -C "$RUNNER_TEMP/lingua-franca" sparse-checkout set test
 
-      - name: Validate against upstream test files
+      - name: Validate against upstream test programs
         if: steps.check.outputs.changed == 'true'
+        id: validate
         run: |
           cd tree-sitter-lf
-          total=$(find /tmp/lingua-franca/test -name "*.lf" | wc -l)
-          errors=$(find /tmp/lingua-franca/test -name "*.lf" \
-            | xargs tree-sitter parse --quiet 2>&1 \
-            | grep -c "ERROR" || true)
-
-          echo "Validation against LF ${{ steps.resolve.outputs.version }}: $errors failures out of $total files"
-
-          # Show failed files if any
-          if [ "$errors" -gt 0 ]; then
-            echo "Failed:"
-            find /tmp/lingua-franca/test -name "*.lf" \
-              | xargs tree-sitter parse --quiet 2>&1 \
-              | grep "ERROR" \
-              | sed 's|/tmp/lingua-franca/||'
-          fi
-
-          # All upstream tests must pass
-          if [ "$errors" -gt 0 ]; then
-            echo "Parse errors detected, aborting."
+          find "$RUNNER_TEMP/lingua-franca/test" \( -name '*.lf' -o -name '*.ulf' \) > "$RUNNER_TEMP/files.txt"
+          total=$(wc -l < "$RUNNER_TEMP/files.txt")
+          if xargs -a "$RUNNER_TEMP/files.txt" -d '\n' npx --yes "tree-sitter-cli@$TREE_SITTER_CLI" parse --quiet > "$RUNNER_TEMP/parse.txt" 2>&1; then
+            echo "All $total upstream test programs parse."
+          else
+            failed=$(grep -c 'ERROR\|MISSING' "$RUNNER_TEMP/parse.txt" || true)
+            echo "::error::$failed of $total upstream test programs fail to parse"
+            sed "s|$RUNNER_TEMP/lingua-franca/||" "$RUNNER_TEMP/parse.txt" | grep 'ERROR\|MISSING' | head -50
             exit 1
           fi
 
-      - name: Create Pull Request
+      - name: Create pull request
         if: steps.check.outputs.changed == 'true'
-        uses: peter-evans/create-pull-request@v7
+        uses: peter-evans/create-pull-request@v8
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
           commit-message: "update tree-sitter grammar for LF ${{ steps.resolve.outputs.version }}"
           branch: update-grammar/${{ steps.resolve.outputs.version }}
           title: "Update tree-sitter grammar for LF ${{ steps.resolve.outputs.version }}"
           body: |
-            ## Summary
-            - Auto-generated tree-sitter grammar from upstream Xtext grammar
-            - LF version: `${{ steps.resolve.outputs.version }}`
-            - Generated by `xtext2ts` converter
+            Automated sync with Lingua Franca `${{ steps.resolve.outputs.version }}`:
 
-            ## Test plan
-            - [ ] Verify `tree-sitter generate` succeeds
-            - [ ] Verify test .lf files parse without errors
-            - [ ] Test syntax highlighting in Neovim
+            - regenerated `tree-sitter-lf/grammar.js` from the upstream Xtext grammar (`xtext2ts`)
+            - regenerated the parser with tree-sitter CLI `${{ env.TREE_SITTER_CLI }}` (ABI ${{ env.TREE_SITTER_ABI }})
+            - all upstream test programs (`.lf` and `.ulf`) parse without errors
+
+            Merging rebuilds the parser binaries (Build Tree-sitter Parser workflow).
+            Check that `queries/lf/*.scm` still reference valid node types (CI runs the query tests).
           labels: automated
