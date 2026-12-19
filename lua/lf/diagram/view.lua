@@ -55,6 +55,9 @@ local KEYS = {
   { "H J K L", "pan" },
   { "=", "fit the diagram to the window" },
   { "r", "reload the diagram" },
+  { "<C-w>HJKL", "move the window to the left/bottom/top/right" },
+  { "<C-w>m", "float: back to the middle" },
+  { "<C-w>+ -", "taller / shorter (<C-w>< >: narrower / wider)" },
   { "q", "close the window" },
   { "mouse", "click, double-click, drag to pan, wheel to zoom" },
 }
@@ -322,6 +325,30 @@ local function float_config()
   }
 end
 
+--- Change the float's placement for the rest of the session (the next float
+--- opens the same way) and apply it at once.
+---@param changes table  fields of diagram.float
+local function refloat(changes)
+  config.diagram.float = vim.tbl_extend("force", config.diagram.float or {}, changes)
+  if valid_win() and state.mode == "float" then
+    vim.api.nvim_win_set_config(state.win, float_config())
+    layout()
+  end
+end
+
+--- Grow (sign 1) or shrink (-1) the float: by [count] lines/columns, or by a
+--- twentieth of the screen.
+---@param dim "height"|"width"
+---@param sign integer
+local function refloat_size(dim, sign)
+  local total = dim == "height" and (vim.o.lines - vim.o.cmdheight - 1) or vim.o.columns
+  local cur = vim.api.nvim_win_get_config(state.win)[dim]
+  local step = vim.v.count > 0 and vim.v.count or math.max(1, math.floor(total / 20 + 0.5))
+  local size = math.max(dim == "height" and 5 or 20, math.min(total, cur + sign * step))
+  -- + 0.5: float_config floors the share back to the same size
+  refloat({ [dim] = (size + 0.5) / total })
+end
+
 local WIN_OPTS = {
   number = false,
   relativenumber = false,
@@ -561,6 +588,25 @@ function M._set_keymaps(buf)
   map("r", function()
     page_action({ kind = "lf/refresh" })
   end)
+  -- Window keys: Vim's own in the split, the same moves for the float.
+  for key, pos in pairs({ H = "left", J = "bottom", K = "top", L = "right", m = "center" }) do
+    map("<C-w>" .. key, function()
+      if state.mode == "float" then
+        refloat({ position = pos })
+      elseif key ~= "m" then
+        vim.cmd.wincmd(key)
+      end
+    end)
+  end
+  for key, how in pairs({ ["+"] = { "height", 1 }, ["-"] = { "height", -1 }, [">"] = { "width", 1 }, ["<lt>"] = { "width", -1 } }) do
+    map("<C-w>" .. key, function()
+      if state.mode == "float" then
+        refloat_size(how[1], how[2])
+      else
+        vim.cmd(("%dwincmd %s"):format(vim.v.count1, key == "<lt>" and "<" or key))
+      end
+    end)
+  end
   map("q", M.hide)
   -- The key that shows the diagram from the code hides it again.
   local toggle = type(config.keymaps) == "table" and config.keymaps.diagram

@@ -839,6 +839,19 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(row100(), ftop, "line 100 just above the float")
   vim.api.nvim_win_set_buf(code_win, code_buf)
   vim.api.nvim_buf_delete(scratch, { force = true })
+
+  -- Window keys move and resize the float, for the session.
+  vim.api.nvim_set_current_win(fwin)
+  local lines = vim.o.lines - vim.o.cmdheight - 1
+  vim.api.nvim_feedkeys(vim.keycode("<C-w>J"), "x", false)
+  local fc = vim.api.nvim_win_get_config(fwin)
+  eq({ fc.col, fc.row + fc.height + 2 }, { 0, lines }, "<C-w>J docks the float at the bottom")
+  eq(require("lf.config").diagram.float.position, "bottom", "and the next float opens there")
+  vim.api.nvim_feedkeys(vim.keycode("3<C-w>-"), "x", false)
+  eq(vim.api.nvim_win_get_config(fwin).height, fc.height - 3, "3<C-w>- makes it 3 lines shorter")
+  vim.api.nvim_feedkeys(vim.keycode("<C-w>m"), "x", false)
+  fc = vim.api.nvim_win_get_config(fwin)
+  eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "<C-w>m centres it")
   view.focus_code()
   eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
   view.stop()
