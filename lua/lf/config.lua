@@ -50,9 +50,17 @@ local defaults = {
     display = "browser",
     -- Window command for display = "split".
     split = "botright vsplit",
-    -- Size (fraction of the editor) and border for display = "float"; clicking
-    -- an element jumps to its code and closes the float unless close_on_jump = false.
-    float = { width = 0.8, height = 0.8, border = "rounded", close_on_jump = true },
+    -- The float for display = "float": size (fraction of the editor), border,
+    -- and position: "center", or docked "right"/"left" (full height, `width`
+    -- wide) or "top"/"bottom" (full width, `height` high), leaving the code
+    -- beside it visible. Clicking an element jumps to its code and the float
+    -- stays open (close_on_jump = true closes it).
+    float = { width = 0.8, height = 0.8, border = "rounded", position = "center", close_on_jump = false },
+    -- Animate diagram changes (expand/collapse, fit, ...) inside Neovim. Off by
+    -- default: every animation frame is an image sent to the terminal, which
+    -- looks choppy, so the diagram goes straight to the end state. The browser
+    -- viewer always animates.
+    animate = false,
     -- Chrome/Chromium used to render the diagram inside Neovim (auto-detected).
     chrome = nil, ---@type string?
     -- How images reach the terminal: "file" (temporary files, flicker-free;
@@ -124,6 +132,10 @@ local function validate(o)
     return v == "browser" or v == "split" or v == "float"
   end, '"browser", "split" or "float"')
   vim.validate("diagram.float", o.diagram.float, "table")
+  vim.validate("diagram.float.position", o.diagram.float.position, function(v)
+    return v == nil or v == "center" or v == "right" or v == "left" or v == "top" or v == "bottom"
+  end, '"center", "right", "left", "top" or "bottom"')
+  vim.validate("diagram.animate", o.diagram.animate, "boolean")
   vim.validate("diagram.transfer", o.diagram.transfer, function(v)
     return v == "auto" or v == "file" or v == "stream"
   end, '"auto", "file" or "stream"')

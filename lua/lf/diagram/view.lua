@@ -27,18 +27,25 @@ local SETTLE_MS = 1500
 -- attempts while it keeps doing so.
 local DISCARD_CHECK_MS = 300
 local DISCARD_CHECK_MAX_MS = 5000
+-- After a jump from the float: how much of the line, from where the jump
+-- landed, must show beside the float to count as visible.
+local REVEAL_COLS = 20
 -- After a resize: when to grab the page at its new size.
 local RESIZE_SNAPSHOT_MS = 150
 local DEFAULT_CELL = { 8, 16 }
 
--- Hide the page header: the window shows the diagram only.
-local INJECT = [[
+-- Runs in the page before its own scripts: settings for the viewer (read by
+-- html/src/main.ts), and no page header (the window shows the diagram only).
+local function inject()
+  return ("window.lfNvim = %s;\n"):format(vim.json.encode({ animate = config.diagram.animate == true }))
+    .. [[
 document.addEventListener('DOMContentLoaded', () => {
   const style = document.createElement('style');
   style.textContent = '#header{display:none!important}#diagram-container{height:100vh!important}';
   document.head.appendChild(style);
 });
 ]]
+end
 
 local KEYS = {
   { "<CR>", "click the element under the cursor" },
@@ -289,17 +296,23 @@ end
 
 local function float_config()
   local f = config.diagram.float or {}
+  local pos = f.position or "center"
   local lines = vim.o.lines - vim.o.cmdheight - 1
-  local width = math.max(20, math.floor(vim.o.columns * (f.width or 0.8)))
-  local height = math.max(5, math.floor(lines * (f.height or 0.8)))
   local border = f.border or "rounded"
   local pad = border == "none" and 0 or 2
+  -- docked to a side, the float spans the editor along that side
+  local full_w, full_h = pos == "top" or pos == "bottom", pos == "right" or pos == "left"
+  local width = full_w and vim.o.columns or math.max(20, math.floor(vim.o.columns * (f.width or 0.8)))
+  local height = full_h and lines or math.max(5, math.floor(lines * (f.height or 0.8)))
+  width, height = math.min(width, vim.o.columns - pad), math.min(height, lines - pad)
+  local col = ({ left = 0, right = vim.o.columns - width - pad })[pos] or math.floor((vim.o.columns - width - pad) / 2)
+  local row = ({ top = 0, bottom = lines - height - pad })[pos] or math.floor((lines - height - pad) / 2)
   return {
     relative = "editor",
-    width = math.min(width, vim.o.columns - pad),
-    height = math.min(height, lines - pad),
-    col = math.floor((vim.o.columns - width - pad) / 2),
-    row = math.floor((lines - height - pad) / 2),
+    width = width,
+    height = height,
+    col = col,
+    row = row,
     border = border,
     title = " Lingua Franca diagram ",
     title_pos = "center",
@@ -484,6 +497,8 @@ local function page_action(action)
   require("lf.diagram").send_to_embedded(action)
 end
 
+local on_key
+
 function M._set_keymaps(buf)
   local function map(lhs, fn, opts)
     vim.keymap.set("n", lhs, fn, vim.tbl_extend("force", { buffer = buf, nowait = true, silent = true }, opts or {}))
@@ -494,6 +509,17 @@ function M._set_keymaps(buf)
         fn(cursor_cell())
       end
     end
+  end
+
+  -- The mouse goes to the page (see on_key). Multi-clicks are mapped here so
+  -- that global mappings of other plugins (vim-matchup maps <2-LeftMouse>)
+  -- do not act on this buffer; a mapped key no longer reaches on_key on its
+  -- own, so the mapping hands it over.
+  for n = 2, 4 do
+    local lhs = ("<%d-LeftMouse>"):format(n)
+    map(lhs, function()
+      on_key(nil, vim.keycode(lhs))
+    end)
   end
 
   -- Keyboard: the cursor is the pointer.
@@ -563,7 +589,7 @@ local MOUSE ---@type table<string, string>
 --- double-clicks are consumed so they don't select or scroll in the buffer.
 ---@param key string
 ---@param typed string
-local function on_key(key, typed)
+function on_key(key, typed)
   if not MOUSE then
     MOUSE = {}
     for k, v in pairs({
@@ -582,7 +608,8 @@ local function on_key(key, typed)
       MOUSE[vim.keycode(("<%d-LeftRelease>"):format(n))] = "release"
     end
   end
-  local kind = MOUSE[typed ~= "" and typed or key]
+  -- `typed` can hold more than one key (a mapped key is reported with the next)
+  local kind = MOUSE[typed] or MOUSE[key]
   if not kind or not valid_win() then
     return
   end
@@ -714,7 +741,7 @@ local function start_chrome(url, cb)
   chrome:send("Browser.getVersion", nil, function(_, ver)
     chrome:open(url, {
       size = { width = state.grid.width, height = state.grid.height },
-      inject = INJECT,
+      inject = inject(),
       user_agent = (ver and ver.userAgent or "Mozilla/5.0") .. " " .. M.UA_TAG,
     }, function(open_err)
       if open_err then
@@ -831,11 +858,80 @@ end
 
 --- After jumping to code from the view: close the float (unless configured
 --- otherwise), else return to the view to keep exploring.
+M._float_config = function()
+  return float_config()
+end
+
+--- Scroll `win` so that its cursor line is not hidden under the float: just
+--- above or below it, whichever has room (nothing to do if it is visible).
+---@param win integer
+function M.reveal(win)
+  if not (valid_win() and state.mode == "float" and vim.api.nvim_win_is_valid(win)) then
+    return
+  end
+  -- the float's extent on screen, border included (1-based rows/columns;
+  -- its position is that of the border's corner)
+  local fpos = vim.api.nvim_win_get_position(state.win)
+  local fcfg = vim.api.nvim_win_get_config(state.win)
+  local bd = (fcfg.border and fcfg.border ~= "none") and 2 or 0
+  local top, bottom = fpos[1] + 1, fpos[1] + fcfg.height + bd
+  local left, right = fpos[2] + 1, fpos[2] + fcfg.width + bd
+  local lnum = vim.api.nvim_win_get_cursor(win)[1]
+  local wpos = vim.api.nvim_win_get_position(win)
+  local wtop = wpos[1] + 1
+  local wbottom = wtop + vim.api.nvim_win_get_height(win) - 1
+  -- Screen row of the line's first row (computed: screenpos() may be stale
+  -- until the next redraw); wrapped lines and folds count as they show.
+  local function row_of()
+    local topline = vim.fn.line("w0", win)
+    if lnum < topline then
+      return nil
+    end
+    local above = lnum > topline
+        and vim.api.nvim_win_text_height(win, { start_row = topline - 1, end_row = lnum - 2 }).all
+      or 0
+    local row = wtop + above
+    return row <= wbottom and row or nil
+  end
+  -- screen column of the cursor (where the jump landed), first row of the line
+  local col = vim.api.nvim_win_call(win, function()
+    return vim.fn.virtcol(".") - vim.fn.winsaveview().leftcol
+  end) + wpos[2] + vim.fn.getwininfo(win)[1].textoff
+  local row = row_of()
+  -- visible: on another row, or enough of it shows beside the float
+  if row and (row < top or row > bottom or col + REVEAL_COLS - 1 < left or col > right) then
+    return
+  end
+  local target -- screen row for the line
+  if top - 1 >= wtop then
+    target = top - 1
+  elseif bottom + 1 <= wbottom then
+    target = bottom + 1
+  else
+    return -- the float covers the whole window height: dock it to a side
+  end
+  vim.api.nvim_win_call(win, function()
+    local view = vim.fn.winsaveview()
+    view.topline = math.max(1, lnum - (target - wtop))
+    vim.fn.winrestview(view)
+    -- wrapped lines above it take more than one row: correct for them
+    for _ = 1, 3 do
+      local now = row_of()
+      if not now or now == target or view.topline <= 1 then
+        break
+      end
+      view.topline = math.max(1, view.topline + (now - target))
+      vim.fn.winrestview(view)
+    end
+  end)
+end
+
 function M.after_jump()
   if not valid_win() then
     return
   end
-  if state.mode ~= "float" or (config.diagram.float or {}).close_on_jump == false then
+  if state.mode ~= "float" or (config.diagram.float or {}).close_on_jump ~= true then
+    M.reveal(vim.api.nvim_get_current_win())
     vim.api.nvim_set_current_win(state.win)
     return
   end

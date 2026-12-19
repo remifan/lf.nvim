@@ -669,7 +669,22 @@ test("config: diagram.display is validated; :LFDiagram completes displays", func
   eq(config.diagram.display, "browser", "invalid display rejected")
   config.setup({ diagram = { display = "float" } })
   eq(config.diagram.display, "float")
+  config.setup({ diagram = { float = { position = "middle" } } })
+  eq(config.diagram.float.position, "center", "invalid float position rejected")
+
+  -- Docked floats span the editor along their side.
+  local view = require("lf.diagram.view")
+  local lines = vim.o.lines - vim.o.cmdheight - 1
+  config.setup({ diagram = { float = { position = "right", width = 0.5 } } })
+  local c = view._float_config()
+  eq({ c.row, c.height, c.col + c.width + 2 }, { 0, lines - 2, vim.o.columns }, "right: full height, at the right edge")
+  config.setup({ diagram = { float = { position = "bottom", height = 0.4 } } })
+  c = view._float_config()
+  eq({ c.col, c.width, c.row + c.height + 2 }, { 0, vim.o.columns - 2, lines }, "bottom: full width, at the bottom")
   config.setup({})
+  c = view._float_config()
+  eq(c.col, math.floor((vim.o.columns - c.width - 2) / 2), "centred by default")
+  eq(config.diagram.float.close_on_jump, false, "the float stays open on a click by default")
   eq(vim.fn.getcompletion("LFDiagram ", "cmdline"), { "browser", "split", "float" })
 end)
 
@@ -709,7 +724,7 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
     "const ws = new WebSocket('ws://' + location.host + '/ws');",
     "const send = (o) => ws.readyState === 1 ? ws.send(JSON.stringify(o)) : ws.addEventListener('open', () => ws.send(JSON.stringify(o)));",
     "const header = () => getComputedStyle(document.getElementById('header')).display;",
-    "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight }));",
+    "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight, animate: window.lfNvim && window.lfNvim.animate }));",
     "for (const t of ['mousedown', 'mouseup', 'wheel']) addEventListener(t, (e) => send({ type: t, x: e.clientX, y: e.clientY, dy: e.deltaY }));",
     "</script></body></html>",
   }, dir .. "/index.html")
@@ -743,7 +758,11 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(err, nil, "browser started")
   local win = view.window()
   local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
-  eq(events[1], { load = true, header = "none", w = cols * 10, h = rows * 20 }, "page sized to the window, header hidden")
+  eq(
+    events[1],
+    { load = true, header = "none", w = cols * 10, h = rows * 20, animate = false },
+    "page sized to the window, header hidden, animations off"
+  )
   assert(agents[1]:find(view.UA_TAG, 1, true), "user agent tagged: " .. tostring(agents[1]))
   eq({ shown[#shown].cols, shown[#shown].rows }, { cols, rows }, "image covers the window")
   local first = shown[#shown].id
@@ -751,6 +770,10 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   local buf = vim.api.nvim_win_get_buf(win)
   eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
   eq(vim.bo[buf].filetype, "lfdiagram")
+  local dbl = vim.api.nvim_buf_call(buf, function()
+    return vim.fn.maparg("<2-LeftMouse>", "n", false, true)
+  end)
+  eq(dbl.buffer, 1, "double-clicks are mapped in the diagram (other plugins' mappings do not apply)")
   vim.api.nvim_set_hl(0, "Normal", { fg = 0xdddddd, bg = 0x101010 })
   vim.api.nvim_set_hl(0, "NormalNC", { bg = 0x202020 })
   vim.api.nvim_exec_autocmds("ColorScheme", {})
@@ -791,6 +814,31 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   assert(id ~= first, "a new transmission uses a new id")
   eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, id, "placeholders follow the new id")
   assert(vim.tbl_contains(deleted, first), "the old image is deleted")
+
+  -- A jump target hidden under the float is scrolled to just above it.
+  local fwin = view.window()
+  local code_buf = vim.api.nvim_win_get_buf(code_win)
+  local scratch = vim.api.nvim_create_buf(false, true)
+  local text = {}
+  for i = 1, 200 do
+    text[i] = ("    "):rep(5) .. "line " .. i
+  end
+  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, text)
+  vim.api.nvim_win_set_buf(code_win, scratch)
+  vim.api.nvim_win_set_cursor(code_win, { 100, 20 }) -- at "line", under the float
+  vim.api.nvim_win_call(code_win, function()
+    vim.cmd("normal! zz")
+  end)
+  local ftop = vim.api.nvim_win_get_position(fwin)[1] -- 0-based row of the border
+  local wtop = vim.api.nvim_win_get_position(code_win)[1] + 1
+  local function row100()
+    return wtop + 100 - vim.fn.line("w0", code_win)
+  end
+  assert(row100() > ftop + 1, "line 100 starts under the float")
+  view.reveal(code_win)
+  eq(row100(), ftop, "line 100 just above the float")
+  vim.api.nvim_win_set_buf(code_win, code_buf)
+  vim.api.nvim_buf_delete(scratch, { force = true })
   view.focus_code()
   eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
   view.stop()

@@ -74,7 +74,9 @@ Defaults:
         display = "browser",        -- or "split"/"float", see |lf-diagram-nvim|
         split = "botright vsplit",  -- window command for "split"
         float = { width = 0.8, height = 0.8, border = "rounded",
-                  close_on_jump = true },
+                  position = "center", -- or docked: "right"/"left"/"top"/"bottom"
+                  close_on_jump = false },
+        animate = false,            -- animate changes inside Neovim
         chrome = nil,               -- Chrome/Chromium binary (auto-detected)
         transfer = "auto",          -- images as "file" or "stream" (SSH)
         cell_size = nil,            -- { w, h } pixels, if not reported
@@ -240,15 +242,27 @@ Otherwise |:LFDiagram| falls back to the browser. |:checkhealth| `lf` reports
 what is missing.
 
 Opening the split keeps the focus in the code; clicking an element jumps to the
-code and stays in the diagram. The float takes the focus and closes when an
-element is clicked (unless `diagram.float.close_on_jump = false`), but not on
-a double-click, which expands or collapses a reactor, nor when the click turns
-into a drag (pan). A click that opens
-another file (the definition of an instance) leaves the diagram showing the
-same file, so a double-click still lands on it; the diagram follows the next
-LF file you switch to, or the current one with |:LFDiagram|. Hiding the
-window (`q`, |:LFDiagramToggle|) keeps the page loaded, so it reopens at once;
-|:LFDiagramClose| stops the browser.
+code and stays in the diagram. The float takes the focus and stays open when
+an element is clicked; if the line jumped to is hidden under the float, the
+code scrolls so that it shows just above or below it. To keep more of the code
+in view, dock the float to a side: `diagram.float.position = "right"` (or
+`"left"`) makes it a full-height panel `width` wide, `"top"`/`"bottom"` a
+full-width one `height` high: >lua
+    diagram = { display = "float", float = { position = "right", width = 0.5 } }
+<
+With `diagram.float.close_on_jump = true` a click closes the float instead,
+but not a double-click, which expands or collapses a reactor, nor a click that
+turns into a drag (pan).
+
+A click that opens another file (the definition of an instance) leaves the
+diagram showing the same file, so a double-click still lands on it; the
+diagram follows the next LF file you switch to, or the current one with
+|:LFDiagram|. Hiding the window (`q`, |:LFDiagramToggle|) keeps the page
+loaded, so it reopens at once; |:LFDiagramClose| stops the browser.
+
+Changes (expanding, collapsing, fitting) are not animated inside Neovim: each
+animation frame would be an image sent to the terminal, which looks choppy.
+Set `diagram.animate = true` to animate them anyway; the browser always does.
 
 `<leader>ld` (|:LFDiagram|) in the code brings the diagram back where it was
 last shown, on the current file, with the element under the cursor selected
@@ -279,9 +293,11 @@ new picture replaces the old one only once it has fully arrived, so a slow
 link makes updates lag but never blank or flicker.
 
 The image is drawn through the colour of the window's text, so a floating
-window blended over it ('winblend') blacks out the cells beneath. Plugins that
-flash the cursor this way, such as beacon.nvim, should ignore the `lfdiagram`
-filetype: >lua
+window blended over it ('winblend') blacks out the cells beneath. For the same
+reason the diagram float itself cannot be translucent (and the code under it
+is not on the terminal's screen to show through): dock it to a side instead.
+Plugins that flash the cursor with a blended window, such as beacon.nvim,
+should ignore the `lfdiagram` filetype: >lua
     require("beacon").setup({ ignore_filetypes = { "lfdiagram" } })
 <
 
