@@ -404,6 +404,63 @@ test("diagram: after a jump the server forgets the selection, so a re-click jump
   assert(ok, err)
 end)
 
+test("diagram: one refresh per file switch; a model of another file is asked again", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure }
+  local fake = { id = 7, notify = function() end, request = function() end }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  config.setup({ diagram = { port = 0, no_browser = true } })
+  local ok, err = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    D.open("browser")
+    local port = tonumber(D.url():match(":(%d+)"))
+    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port })
+    vim.wait(3000, function()
+      return tab.status ~= nil
+    end)
+    tab.send(vim.json.encode({ clientId = "c1", action = { kind = "requestModel", options = {} } }))
+    local function refreshes()
+      return #vim.tbl_filter(function(f)
+        return f:find('"lf/refresh"', 1, true) ~= nil
+      end, tab.frames)
+    end
+    local function settle(n)
+      vim.wait(300, function()
+        return refreshes() > n
+      end)
+      return refreshes()
+    end
+    vim.wait(300)
+    local n = refreshes()
+    D.on_lsp_attach(fake) -- the same server, attaching to the next file opened
+    eq(settle(n), n, "no second refresh when the server attaches to another buffer")
+    D.on_lsp_attach({ id = 8, notify = function() end }) -- a restarted server
+    eq(settle(n), n + 1, "a new server gets the diagram again")
+
+    local other = { kind = "setModel", newRoot = { id = vim.uri_from_fname(fixtures .. "/Py.lf") } }
+    for _ = 1, 5 do
+      D.on_server_action({ clientId = "c1", action = other })
+    end
+    vim.wait(300)
+    eq(refreshes(), n + 4, "a model of another file asks again, three times at most")
+    tab.close()
+  end)
+  D.close()
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  config.setup({})
+  assert(ok, err)
+end)
+
 test("diagram: a click that opens another file keeps the diagram (double-click expands)", function()
   local D, view = require("lf.diagram"), require("lf.diagram.view")
   local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")

@@ -26,11 +26,13 @@ local M = {}
 ---@field prefs_synced? boolean  the tab shows our navigation preferences
 ---@field embedded? boolean    the tab is the headless page of lf.diagram.view
 ---@field selected? table<string, true>  ids selected in the tab, as the server sees them
+---@field stale? integer       models of another file received since asking for `uri`
 
 local state = {
   server = nil, ---@type lf.ws.Server?
   viewers = {}, ---@type table<integer, lf.diagram.Viewer>  by connection id
   uri = nil, ---@type string?  document followed by the diagrams
+  lsp_client_id = nil, ---@type integer?  server the diagrams were last set up with
   jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
   jumping = false, -- inside a jump from the diagram
   pending_jump = nil, ---@type uv.uv_timer_t?  jump to a file not loaded yet, after a click
@@ -269,6 +271,9 @@ local function on_browser_message(conn, text)
       needsClientLayout = false,
       needsServerLayout = true,
     })
+    if viewer.uri ~= state.uri then
+      viewer.stale = 0
+    end
     viewer.uri = state.uri
     send_to_viewer(viewer, { kind = "lf/status", level = "info", message = vim.fs.basename(vim.uri_to_fname(state.uri)) })
   end
@@ -300,6 +305,7 @@ local function reveal(r)
 end
 
 local REVEAL_WAIT_MS = 10000 -- give up on a pending reveal after this long
+local STALE_RETRIES = 3 -- requests again after a model of another file
 
 function M.on_server_action(message)
   trace("←server", message)
@@ -307,15 +313,31 @@ function M.on_server_action(message)
     return
   end
   local text = vim.json.encode(message)
+  local kind = type(message.action) == "table" and message.action.kind
+  -- The root of a model is its file: one for another file than the viewer
+  -- asked for answers an earlier request (files switched quickly), and the
+  -- answer to the last one may never come. Ask again, a few times.
+  local root = (kind == "setModel" or kind == "updateModel") and message.action.newRoot
+  local file = type(root) == "table" and type(root.id) == "string" and root.id:match("^file:") and vim.uri_to_fname(root.id)
   for _, v in pairs(state.viewers) do
     if v.client_id == message.clientId then
       if type(message.action) == "table" then
         track_selection(v, message.action) -- code → diagram selects too
       end
       state.server:send(v.conn, text)
+      if file and v.uri then
+        if file ~= vim.uri_to_fname(v.uri) then
+          v.stale = (v.stale or 0) + 1
+          if v.stale <= STALE_RETRIES then
+            trace("stale model", { got = root.id, want = v.uri })
+            send_to_viewer(v, { kind = "lf/refresh" })
+          end
+        else
+          v.stale = 0
+        end
+      end
     end
   end
-  local kind = type(message.action) == "table" and message.action.kind
   local r = state.reveal
   if r and (kind == "setModel" or kind == "updateModel") then
     state.reveal = nil
@@ -412,10 +434,15 @@ function M.on_client_exit()
   end
 end
 
---- A (re)started language server attached: restore diagram state.
+--- A language server attached to a buffer. A new (restarted) one gets the
+--- diagram state again; the same server attaching to the next file opened
+--- does not: the diagram follows that file already (BufEnter), and a second
+--- refresh at the same moment makes the server's replies interleave (the
+--- model can be lost, or replaced by one without layout).
 ---@param client vim.lsp.Client
 function M.on_lsp_attach(client)
-  if state.server then
+  if state.server and client.id ~= state.lsp_client_id then
+    state.lsp_client_id = client.id
     send_preferences(client)
     refresh_all()
   end
@@ -590,6 +617,7 @@ function M.open(mode)
   if not client then
     return
   end
+  state.lsp_client_id = client.id
   local where = display((mode and mode ~= "") and mode or state.last_display)
   if not where then
     return
