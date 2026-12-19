@@ -854,6 +854,14 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end, 50)
   eq({ events[1].type, events[1].dy < 0 }, { "wheel", true }, "+ zooms in (wheel up)")
 
+  -- In the split, l moves the cursor (in the float it docks)
+  local was = vim.api.nvim_get_current_win()
+  vim.api.nvim_set_current_win(view.window())
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  vim.api.nvim_feedkeys("3l", "x", false)
+  eq(vim.fn.virtcol("."), 4, "3l moves the cursor in the split")
+  vim.api.nvim_set_current_win(was)
+
   -- Hide and show again (the page stays loaded), then as a float.
   vim.api.nvim_feedkeys("q", "x", false)
   assert(not view.is_visible() and view.is_running(), "hidden, browser kept")
@@ -900,15 +908,15 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   -- Window keys move and resize the float, for the session.
   vim.api.nvim_set_current_win(fwin)
   local lines = vim.o.lines - vim.o.cmdheight - 1
-  vim.api.nvim_feedkeys(vim.keycode("<C-w>J"), "x", false)
+  vim.api.nvim_feedkeys("j", "x", false)
   local fc = vim.api.nvim_win_get_config(fwin)
-  eq({ fc.col, fc.row + fc.height + 2 }, { 0, lines }, "<C-w>J docks the float at the bottom")
+  eq({ fc.col, fc.row + fc.height + 2 }, { 0, lines }, "j docks the float at the bottom")
   eq(require("lf.config").diagram.float.position, "bottom", "and the next float opens there")
   vim.api.nvim_feedkeys(vim.keycode("3<C-w>-"), "x", false)
   eq(vim.api.nvim_win_get_config(fwin).height, fc.height - 3, "3<C-w>- makes it 3 lines shorter")
-  vim.api.nvim_feedkeys(vim.keycode("<C-w>m"), "x", false)
+  vim.api.nvim_feedkeys("m", "x", false)
   fc = vim.api.nvim_win_get_config(fwin)
-  eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "<C-w>m centres it")
+  eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "m centres it")
   view.focus_code()
   eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
   view.stop()

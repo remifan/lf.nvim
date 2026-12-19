@@ -55,8 +55,8 @@ local KEYS = {
   { "H J K L", "pan" },
   { "=", "fit the diagram to the window" },
   { "r", "reload the diagram" },
-  { "<C-w>HJKL", "move the window to the left/bottom/top/right" },
-  { "<C-w>m", "float: back to the middle" },
+  { "h j k l", "float: dock it left/bottom/top/right (arrows move)" },
+  { "m", "float: back to the middle" },
   { "<C-w>+ -", "taller / shorter (<C-w>< >: narrower / wider)" },
   { "q", "close the window" },
   { "mouse", "click, double-click, drag to pan, wheel to zoom" },
@@ -588,16 +588,18 @@ function M._set_keymaps(buf)
   map("r", function()
     page_action({ kind = "lf/refresh" })
   end)
-  -- Window keys: Vim's own in the split, the same moves for the float.
-  for key, pos in pairs({ H = "left", J = "bottom", K = "top", L = "right", m = "center" }) do
-    map("<C-w>" .. key, function()
+  -- In the float, h j k l dock it to that side and m centres it (the arrow
+  -- keys move the cursor); in the split they move the cursor as usual.
+  for key, pos in pairs({ h = "left", j = "bottom", k = "top", l = "right", m = "center" }) do
+    map(key, function()
       if state.mode == "float" then
         refloat({ position = pos })
       elseif key ~= "m" then
-        vim.cmd.wincmd(key)
+        vim.cmd("normal! " .. vim.v.count1 .. key)
       end
     end)
   end
+  -- resizing: Vim's own keys in the split, the same for the float
   for key, how in pairs({ ["+"] = { "height", 1 }, ["-"] = { "height", -1 }, [">"] = { "width", 1 }, ["<lt>"] = { "width", -1 } }) do
     map("<C-w>" .. key, function()
       if state.mode == "float" then

@@ -250,8 +250,8 @@ in view, dock the float to a side: `diagram.float.position = "right"` (or
 full-width one `height` high: >lua
     diagram = { display = "float", float = { position = "right", width = 0.5 } }
 <
-In the float, `<C-w>H`, `<C-w>J`, `<C-w>K` and `<C-w>L` dock it to the left,
-bottom, top or right, `<C-w>m` centres it again, and `<C-w>+ - < >` resize it.
+In the float, `h`, `j`, `k` and `l` dock it to the left, bottom, top or right,
+`m` centres it again, and `<C-w>+ - < >` resize it.
 The change lasts until Neovim exits: the float reopens where you left it.
 With `diagram.float.close_on_jump = true` a click closes the float instead,
 but not a double-click, which expands or collapses a reactor, nor a click that
@@ -281,10 +281,9 @@ cursor is the pointer, it hovers what it is on):
     H J K L     pan
     =           fit the diagram to the window
     r           reload the diagram
-    <C-w>H J K L
-                move the window to the far left/bottom/top/right: for the
-                float, dock it there (see below)
-    <C-w>m      float: back to the middle
+    h j k l     float: dock it to the left/bottom/top/right (see below);
+                the arrow keys move the cursor
+    m           float: back to the middle
     <C-w>+ -    make the window taller/shorter ([count] lines, or a
                 twentieth of the screen for the float)
     <C-w>< >    make it narrower/wider
