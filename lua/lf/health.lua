@@ -96,7 +96,7 @@ function M.check()
       ("Diagrams in Neovim: %s, cell %s, images sent as %s"):format(
         terminal,
         cw and ("%dx%d px"):format(cw, ch) or "size unknown",
-        require("lf.diagram.kitty").transfer() == "file" and "temporary files" or "inline data (SSH)"
+        require("lf.diagram.kitty").transfer() == "file" and "temporary files" or "inline data"
       )
     )
     if not cw then

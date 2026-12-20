@@ -119,7 +119,7 @@ end
 ---@return integer? width, integer? height
 function M.cell_size()
   local ok, ffi = pcall(require, "ffi")
-  if not ok then
+  if not ok or jit.os == "Windows" then -- (no ioctl there: callers fall back)
     return
   end
   pcall(
@@ -132,7 +132,16 @@ function M.cell_size()
   local request = jit.os == "OSX" and 0x40087468 or 0x5413
   local ws = ffi.new("struct lf_winsize")
   local function query(fd)
-    return fd and fd >= 0 and ffi.C.ioctl(fd, request, ws) == 0 and ws.ws_col > 0 and ws.ws_xpixel > 0
+    if not (fd and fd >= 0) then
+      return false
+    end
+    local called, rc = pcall(ffi.C.ioctl, fd, request, ws)
+    return called
+      and rc == 0
+      and ws.ws_col > 0
+      and ws.ws_row > 0
+      and ws.ws_xpixel > 0
+      and ws.ws_ypixel > 0
   end
   local tty = vim.uv.fs_open("/dev/tty", "r", 0)
   local got = query(tty) or query(2) or query(1)

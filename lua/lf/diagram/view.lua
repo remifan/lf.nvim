@@ -100,8 +100,14 @@ local function valid_win()
   return state.win ~= nil and vim.api.nvim_win_is_valid(state.win)
 end
 
+--- The window exists and is in the current tab page (a window in another
+--- tab page is not on screen).
+local function on_this_tab()
+  return valid_win() and vim.api.nvim_win_get_tabpage(state.win) == vim.api.nvim_get_current_tabpage()
+end
+
 function M.is_visible()
-  return valid_win()
+  return on_this_tab()
 end
 
 function M.is_running()
@@ -169,7 +175,8 @@ end
 
 ---@param force? boolean send even if the terminal already has this frame
 function draw(force)
-  if not (state.frame and state.grid and valid_win()) then
+  -- (not while the window is in another tab page: TabEnter draws on return)
+  if not (state.frame and state.grid and on_this_tab()) then
     return
   end
   local g = state.grid
@@ -777,6 +784,14 @@ local function setup_autocmds()
     end,
   })
   vim.api.nvim_create_autocmd("ColorScheme", { group = augroup, callback = set_highlight })
+  vim.api.nvim_create_autocmd("TabEnter", {
+    group = augroup,
+    callback = function()
+      if on_this_tab() then
+        draw(true) -- frames that came while away; the screen was redrawn
+      end
+    end,
+  })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = augroup,
     callback = function()
@@ -866,13 +881,13 @@ function M.show(mode, url, cb)
     return cb(why)
   end
   if valid_win() then
-    if state.mode == mode then
+    if state.mode == mode and on_this_tab() then
       if mode == "float" then
         vim.api.nvim_set_current_win(state.win)
       end
       return cb()
     end
-    M.hide()
+    M.hide() -- another display, or in another tab page: reopen here
   end
   state.id = state.id or kitty.new_id()
   state.discarded = kitty.tmux_discarded()
@@ -971,7 +986,10 @@ end
 --- above or below it, whichever has room (nothing to do if it is visible).
 ---@param win integer
 function M.reveal(win)
-  if not (valid_win() and state.mode == "float" and vim.api.nvim_win_is_valid(win)) then
+  if
+    not (on_this_tab() and state.mode == "float" and vim.api.nvim_win_is_valid(win))
+    or vim.api.nvim_win_get_tabpage(win) ~= vim.api.nvim_get_current_tabpage()
+  then
     return
   end
   -- the float's extent on screen, border included (1-based rows/columns;

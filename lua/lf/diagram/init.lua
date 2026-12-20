@@ -85,8 +85,10 @@ function M.url()
   if not state.server then
     return nil
   end
+  -- (all interfaces: "localhost" reaches them over IPv4 and IPv6; only ::1:
+  -- localhost may resolve to 127.0.0.1, which that server doesn't listen on)
   local host = config.diagram.host
-  if host == "0.0.0.0" or host == "127.0.0.1" or host == "::" or host == "::1" then
+  if host == "0.0.0.0" or host == "127.0.0.1" or host == "::" then
     host = "localhost"
   elseif host:find(":", 1, true) then
     host = "[" .. host .. "]" -- IPv6 literal

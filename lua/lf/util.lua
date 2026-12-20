@@ -270,8 +270,12 @@ end
 ---@return integer bufnr
 function M.jump(path, pos)
   local bufnr = vim.fn.bufadd(path)
-  -- Prefer a window already showing the buffer, then the current window.
-  local win = vim.fn.win_findbuf(bufnr)[1]
+  -- Prefer a window of this tab page already showing the buffer, then the
+  -- current window (not another tab page: the jump would leave this one).
+  local tab = vim.api.nvim_get_current_tabpage()
+  local win = vim.iter(vim.fn.win_findbuf(bufnr)):find(function(w)
+    return vim.api.nvim_win_get_tabpage(w) == tab
+  end)
   if win then
     vim.api.nvim_set_current_win(win)
   else

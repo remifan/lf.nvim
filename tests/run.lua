@@ -161,6 +161,24 @@ test("downloads are checked against their published checksum", function()
   vim.fn.delete(dir, "rf")
 end)
 
+test("util.jump stays in the current tab page", function()
+  local util = require("lf.util")
+  local file = fixtures .. "/Hello.lf"
+  local first = vim.api.nvim_get_current_tabpage()
+  local ok, err = pcall(function()
+    vim.cmd("tabnew " .. vim.fn.fnameescape(file)) -- shown in another tab page
+    vim.cmd("tabnew")
+    local here = vim.api.nvim_get_current_tabpage()
+    util.jump(file, { line = 2, character = 0 })
+    eq(vim.api.nvim_get_current_tabpage(), here, "no switch to the other tab page")
+    eq(vim.api.nvim_buf_get_name(0), file)
+    eq(vim.api.nvim_win_get_cursor(0)[1], 3)
+  end)
+  vim.api.nvim_set_current_tabpage(first)
+  vim.cmd("silent! tabonly")
+  assert(ok, err)
+end)
+
 test("util helpers", function()
   local util = require("lf.util")
   eq(util.relative("/p/src", "/p/src/lib/A.lf"), "lib/A.lf")
@@ -544,6 +562,58 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   vim.api.nvim_buf_delete(other, { force = true })
   vim.cmd("colorscheme default") -- clears all highlight groups
   eq(vim.api.nvim_get_hl(0, { name = "LfDiagramJump" }).link, "Visual", "flash highlight survives :colorscheme")
+end)
+
+test("diagram: viewer URLs for IPv6 hosts", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure }
+  local fake = { notify = function() end }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  local function url_for(host)
+    config.setup({ diagram = { host = host, port = 0, no_browser = true } })
+    open(fixtures .. "/Hello.lf")
+    D.open("browser")
+    local url = D.url()
+    local page
+    if url and vim.fn.executable("curl") == 1 then
+      vim.system({ "curl", "-gs", url }, { text = true }, function(r)
+        page = r.stdout or ""
+      end)
+      vim.wait(5000, function()
+        return page ~= nil
+      end)
+    end
+    D.close()
+    return url, page
+  end
+  local ok, err = pcall(function()
+    local probe = vim.uv.new_tcp()
+    local v6 = probe:bind("::1", 0) -- (no IPv6 loopback: nothing to test)
+    probe:close()
+    if not v6 then
+      return
+    end
+    local url, page = url_for("::1")
+    assert(url and url:find("^http://%[::1%]:%d+/%x+/$"), "a bracketed ::1, not localhost: " .. tostring(url))
+    if page then
+      assert(page:find("viewer"), "served at that URL")
+    end
+    url = url_for("::")
+    assert(url and url:find("^http://localhost:%d+/"), "all interfaces: localhost: " .. tostring(url))
+  end)
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  config.setup({})
+  assert(ok, err)
 end)
 
 test("diagram: after a jump the server forgets the selection, so a re-click jumps again", function()
@@ -1208,6 +1278,26 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "m centres it")
   view.focus_code()
   eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
+
+  -- Tab pages: no drawing for a window in another tab page; :LFDiagram in
+  -- another tab page moves the view there.
+  local tab1 = vim.api.nvim_get_current_tabpage()
+  vim.cmd("tabnew")
+  assert(not view.is_visible(), "not visible from another tab page")
+  n = #shown
+  local chrome = view._chrome()
+  chrome:send("Runtime.evaluate", { expression = "document.body.style.background = '#a36'" })
+  vim.wait(1500)
+  eq(#shown, n, "nothing drawn for a window in another tab page")
+  vim.api.nvim_set_current_tabpage(tab1)
+  assert(vim.wait(3000, function()
+    return #shown > n
+  end, 50), "drawn on returning to its tab page")
+  vim.cmd("tabnext")
+  view.show("float", url)
+  assert(view.is_visible() and view.is_current(), "moved to this tab page")
+  assert(not vim.api.nvim_win_is_valid(fwin), "the window in the other tab page is closed")
+  vim.cmd("tabclose")
   view.stop()
   assert(not view.is_visible(), "closed")
   vim.wait(5000, function()
