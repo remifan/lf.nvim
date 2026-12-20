@@ -4,11 +4,15 @@
 set -euo pipefail
 
 lf_ver=$(cat .lf-upstream-version 2>/dev/null || echo "unknown")
-notes="Pre-built artifacts for lf.nvim, published automatically by GitHub Actions:
+notes="Pre-built artifacts for lf.nvim, published automatically by GitHub Actions.
+The title names the LF version the grammar follows; the other files are updated on their own.
 
-- \`lsp-<version>-all.jar\`: Lingua Franca language server (\`:LFLspInstall\`)
-- \`treesitter-<os>-<arch>.{so,dll}\` + \`treesitter.stamp\`: tree-sitter parser (\`:LFTSInstall\`)
-- \`diagram-viewer.tar.gz\`: browser diagram viewer (\`:LFDiagram\`)
+- \`lsp-<version>-all.jar\`: Lingua Franca language server (\`:LFLspInstall\` takes the newest).
+  Each LF release adds one and older ones are kept, so that a project on an older
+  \`lfc\` can use the matching server: \`:LFLspInstall 0.12.1\`, or \`:LFLspInstall!\` to pick.
+- \`treesitter-<os>-<arch>.{so,dll}\` + \`treesitter.stamp\`: tree-sitter parser (\`:LFTSInstall\`) for
+  Linux x64/arm64 (\`.so\`), macOS x64/arm64 (\`darwin\`, \`.so\`) and Windows x64/arm64 (\`win\`, \`.dll\`)
+- \`diagram-viewer.tar.gz\`: diagram viewer (\`:LFDiagram\`)
 - \`queries.zip\`: queries for older plugin versions"
 
 if ! gh release view artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
