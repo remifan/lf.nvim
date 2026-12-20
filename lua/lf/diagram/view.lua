@@ -1094,7 +1094,7 @@ end
 function M.info()
   local cw, ch = kitty.cell_size()
   return {
-    visible = valid_win(),
+    visible = on_this_tab(),
     mode = state.mode,
     browser = state.chrome ~= nil,
     cell = cw and ("%dx%d px"):format(cw, ch) or nil,

@@ -60,16 +60,38 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0 # (superseded.sh compares with main)
 
+      - name: Superseded by a newer commit?
+        id: current
+        run: |
+          if .github/scripts/superseded.sh html .github/workflows/build-diagram.yml .github/scripts; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # (outside the checkout: build output must not replace the scripts this
+      # job runs with a write token)
       - uses: actions/download-artifact@v8
+        if: steps.current.outputs.publish == 'true'
         with:
           name: diagram-viewer
+          path: ${{ runner.temp }}/dist
+
+      - name: Check the artifact
+        if: steps.current.outputs.publish == 'true'
+        run: |
+          [ "$(ls -A "$RUNNER_TEMP/dist")" = "diagram-viewer.tar.gz" ] || { echo "::error::unexpected files in the artifact"; exit 1; }
+          tar -tzf "$RUNNER_TEMP/dist/diagram-viewer.tar.gz" >/dev/null
 
       - uses: actions/attest-build-provenance@v4
+        if: steps.current.outputs.publish == 'true'
         with:
-          subject-path: diagram-viewer.tar.gz
+          subject-path: ${{ runner.temp }}/dist/diagram-viewer.tar.gz
 
       - name: Publish
+        if: steps.current.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .github/scripts/publish.sh diagram-viewer.tar.gz
+        run: .github/scripts/publish.sh "$RUNNER_TEMP/dist/diagram-viewer.tar.gz"

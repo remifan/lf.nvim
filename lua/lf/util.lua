@@ -48,6 +48,19 @@ function M.run(cmd, opts, on_exit)
   end
 end
 
+--- `n` random bytes from the system's secure source, as hex; nil if none.
+---@param n integer
+---@return string?
+function M.random_hex(n)
+  local ok, rnd = pcall(vim.uv.random, n)
+  if not ok or type(rnd) ~= "string" then
+    return nil
+  end
+  return (rnd:gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end))
+end
+
 --- Move `src` to `dest`, replacing `dest` (os.rename can't on Windows).
 ---@param src string
 ---@param dest string
@@ -59,31 +72,34 @@ end
 
 --- SHA-256 of a file as lowercase hex, or nil. Neovim 0.11's sha256() can't
 --- take binary data (a string with NULs becomes a Blob): then an external
---- tool hashes it.
+--- tool hashes it (without reading the file into memory first).
 ---@param path string
 ---@param cb fun(hex?: string)
 function M.sha256_file(path, cb)
-  local data = M.read_file(path)
-  if not data then
-    return cb(nil)
+  if pcall(vim.fn.sha256, "a\0b") then
+    local data = M.read_file(path)
+    return cb(data and vim.fn.sha256(data) or nil)
   end
-  local ok, sum = pcall(vim.fn.sha256, data)
-  if ok and type(sum) == "string" and #sum == 64 then
-    return cb(sum)
-  end
-  local cmd
+  local cmd, line_hex
   if vim.fn.executable("sha256sum") == 1 then
-    cmd = { "sha256sum", path }
+    cmd = { "sha256sum", "--", path }
   elseif vim.fn.executable("shasum") == 1 then
-    cmd = { "shasum", "-a", "256", path }
+    cmd = { "shasum", "-a", "256", "--", path }
   elseif vim.fn.executable("certutil") == 1 then
-    cmd = { "certutil", "-hashfile", path, "SHA256" }
+    -- "SHA256 hash of <path>:", then the hash (spaced out on old Windows)
+    cmd, line_hex = { "certutil", "-hashfile", path, "SHA256" }, true
   else
     return cb(nil)
   end
   M.run(cmd, { text = true }, function(res)
-    for hex in (res.code == 0 and res.stdout or ""):gmatch("%x+") do
-      if #hex == 64 then
+    local out = res.code == 0 and res.stdout or ""
+    if not line_hex then
+      local hex = out:match("^\\?(%x+)%s") -- "<hash>  <path>"
+      return cb(hex and #hex == 64 and hex:lower() or nil)
+    end
+    for line in out:gmatch("[^\r\n]+") do
+      local hex = line:gsub("%s", "")
+      if #hex == 64 and hex:match("^%x+$") then
         return cb(hex:lower())
       end
     end
@@ -101,11 +117,15 @@ function M.download(url, dest, cb)
     return cb("curl is not installed")
   end
   M.run({ "curl", "-fsSL", "--retry", "2", url .. ".sha256" }, { text = true }, function(sres)
-    local want = sres.code == 0 and (sres.stdout or ""):match("^%s*(%x+)%s*$")
-    if not want or #want ~= 64 then
-      return cb(("no checksum published for %s"):format(url))
+    if sres.code ~= 0 then
+      return cb(("download of %s.sha256 failed: %s"):format(url, vim.trim(sres.stderr or "")))
     end
-    local tmp = dest .. ".part"
+    local want = (sres.stdout or ""):match("^%s*(%x+)%s*$")
+    if not want or #want ~= 64 then
+      return cb(("no valid checksum published for %s"):format(url))
+    end
+    -- (a name of its own: another Neovim may be downloading the same file)
+    local tmp = ("%s.%s.part"):format(dest, M.random_hex(6) or vim.fn.getpid())
     vim.fn.mkdir(vim.fs.dirname(dest), "p")
     M.run({ "curl", "-fsSL", "--retry", "2", "-o", tmp, url }, {}, function(res)
       if res.code ~= 0 then

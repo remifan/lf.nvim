@@ -11,9 +11,7 @@ on:
         type: string
 
 permissions:
-  contents: write # the pull request branch
-  pull-requests: write
-  actions: write # keep the schedule alive
+  contents: read
 
 env:
   # Keep in sync with .github/workflows/ci.yml
@@ -21,21 +19,27 @@ env:
   TREE_SITTER_ABI: "14"
 
 jobs:
-  sync:
+  # Scheduled workflows are disabled after 60 days without repository
+  # activity; re-enabling through the API resets that timer.
+  keep-alive:
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
     steps:
-      # (no token left in .git for the generator and the npm package to see;
-      # create-pull-request authenticates by itself)
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-grammar.yml/enable" || true
+
+  # Runs the generator and npm packages: read-only, hands over a patch.
+  generate:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.check.outputs.changed }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      # Scheduled workflows are disabled after 60 days without repository
-      # activity; re-enabling through the API resets that timer.
-      - name: Keep schedule alive
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/sync-grammar.yml/enable" || true
 
       - name: Resolve LF version
         id: resolve
@@ -123,15 +127,59 @@ jobs:
             exit 1
           fi
 
-      - name: Create pull request
+      - name: Make the patch
         if: steps.check.outputs.changed == 'true'
+        run: |
+          git add -A
+          git diff --cached --binary > "$RUNNER_TEMP/grammar.patch"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.check.outputs.changed == 'true'
+        with:
+          name: grammar-patch
+          path: ${{ runner.temp }}/grammar.patch
+          retention-days: 7
+
+  # Holds the write token; runs no code from the generate job, and takes
+  # only the files a grammar update may change.
+  pull-request:
+    needs: generate
+    if: needs.generate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the pull request branch
+      pull-requests: write
+    env:
+      VERSION: ${{ needs.generate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: grammar-patch
+          path: ${{ runner.temp }}/patch
+
+      - name: Apply the patch
+        run: |
+          patch="$RUNNER_TEMP/patch/grammar.patch"
+          allowed='^(tree-sitter-lf/grammar\.js|tree-sitter-lf/src/.+|\.xtext-grammar-sha256|\.lf-upstream-version)$'
+          bad=$(git apply --numstat "$patch" | cut -f3 | grep -Ev "$allowed" || true)
+          if [ -n "$bad" ]; then
+            echo "::error::the patch changes files a grammar update must not: $bad"
+            exit 1
+          fi
+          git apply "$patch"
+
+      - name: Create pull request
         uses: peter-evans/create-pull-request@v8
         with:
-          commit-message: "update tree-sitter grammar for LF ${{ steps.resolve.outputs.version }}"
-          branch: update-grammar/${{ steps.resolve.outputs.version }}
-          title: "Update tree-sitter grammar for LF ${{ steps.resolve.outputs.version }}"
+          commit-message: "update tree-sitter grammar for LF ${{ env.VERSION }}"
+          branch: update-grammar/${{ env.VERSION }}
+          title: "Update tree-sitter grammar for LF ${{ env.VERSION }}"
           body: |
-            Automated sync with Lingua Franca `${{ steps.resolve.outputs.version }}`:
+            Automated sync with Lingua Franca `${{ env.VERSION }}`:
 
             - regenerated `tree-sitter-lf/grammar.js` from the upstream Xtext grammar (`xtext2ts`)
             - regenerated the parser with tree-sitter CLI `${{ env.TREE_SITTER_CLI }}` (ABI ${{ env.TREE_SITTER_ABI }})

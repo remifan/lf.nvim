@@ -218,9 +218,11 @@ The server listens on `diagram.host` and accepts requests only for local host
 names, from its own origin, and under a secret path: the URL is
 `http://127.0.0.1:8765/<token>/` (|:LFDiagramStatus| shows it), so other users
 of the machine cannot use the viewer to reach your language server. The token
-is kept in `stdpath("state")/lf-diagram-token` (readable by you only), so open
-tabs reconnect after Neovim restarts; delete the file for a new one. Over SSH
-forward the port: >sh
+is new every time the server starts and is not stored, so a browser tab left
+open from an earlier session can't reconnect: open the new URL (|:LFDiagram|).
+With `no_browser = false` the browser is given a one-time link that redirects
+to the URL (other users can see programs' arguments). Over SSH forward the
+port: >sh
     ssh -L 8765:127.0.0.1:8765 host
 <
 Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
@@ -324,12 +326,14 @@ grammar, or compiled locally (`$CC`, `cc`, `gcc` or `clang`).
 
 Downloads (parser, language server, diagram viewer) come from the `artifacts`
 release of the plugin's GitHub repository and are checked against the
-`<file>.sha256` published with them. Each file also has a build provenance
-attestation from GitHub Actions; to check one yourself: >sh
-    gh attestation verify lsp-0.13.0-all.jar --repo remifan/lf.nvim
+`<file>.sha256` published with them. Files built since December 2026 also
+have a build provenance attestation from GitHub Actions (language-server jars
+of earlier LF versions do not); to check one yourself: >sh
+    gh attestation verify diagram-viewer.tar.gz --repo remifan/lf.nvim
 <
-To never load a downloaded binary, set `syntax.auto_install = false` and
-compile the parser yourself (needs a C compiler): >vim
+To never load a downloaded parser, set `syntax.auto_install = false` and
+compile the parser yourself (needs a C compiler); this replaces one downloaded
+before: >vim
     :lua require("lf.treesitter").install({ compile = true, force = true })
 <
 

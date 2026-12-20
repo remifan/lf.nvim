@@ -15,8 +15,9 @@ The title names the LF version the grammar follows; the other files are updated 
 - \`diagram-viewer.tar.gz\`: diagram viewer (\`:LFDiagram\`)
 - \`queries.zip\`: queries for older plugin versions
 
-Each file has a \`<file>.sha256\` that lf.nvim checks downloads against, and a build
-provenance attestation: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
+Each file has a \`<file>.sha256\` that lf.nvim checks downloads against. Files built since
+December 2026 also have a build provenance attestation (language-server jars of earlier LF
+versions do not): \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
 
 # (another workflow may create it at the same moment: then edit theirs)
 if gh release view artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||

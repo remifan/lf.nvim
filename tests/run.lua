@@ -123,15 +123,16 @@ test("downloads are checked against their published checksum", function()
     end)
     return done, util.read_file(dest)
   end
-  -- (the test's own hash: by the tool, as on Neovim 0.11)
-  local want
+  local want = "37c9adc7b62c04b673b0877958db82ec8cd11b7b8581ee9927e205f1fb033da3" -- (Python's hashlib)
+  local by_nvim
   util.sha256_file(dir .. "/a.bin", function(h)
-    want = h
+    by_nvim = h or false
   end)
   vim.wait(5000, function()
-    return want ~= nil
+    return by_nvim ~= nil
   end)
-  -- the same with Neovim's sha256() unable to take binary data
+  eq(by_nvim, want, "hashed")
+  -- the same with Neovim's sha256() unable to take binary data (0.11)
   local sha256 = vim.fn.sha256
   vim.fn.sha256 = function(s)
     assert(not s:find("\0", 1, true), "E976: Using a Blob as a String")
@@ -156,8 +157,12 @@ test("downloads are checked against their published checksum", function()
   assert(err and err:find("checksum"), tostring(err))
   eq(got, nil, "a mismatching file is not kept")
   err, got = get(nil)
-  assert(err and err:find("no checksum"), tostring(err))
+  assert(err and err:find("a%.bin%.sha256 failed"), "names the missing checksum: " .. tostring(err))
   eq(got, nil)
+  err, got = get("not a checksum")
+  assert(err and err:find("no valid checksum"), tostring(err))
+  eq(got, nil)
+  eq(#vim.fn.glob(dir .. "/out/*.part", true, true), 0, "no partial files left")
   vim.fn.delete(dir, "rf")
 end)
 
@@ -165,6 +170,9 @@ test("util.jump stays in the current tab page", function()
   local util = require("lf.util")
   local file = fixtures .. "/Hello.lf"
   local first = vim.api.nvim_get_current_tabpage()
+  -- (opening an LF file would start a parser download: the compile test
+  -- below must compile, not find a download running)
+  require("lf.config").setup({ syntax = { auto_install = false } })
   local ok, err = pcall(function()
     vim.cmd("tabnew " .. vim.fn.fnameescape(file)) -- shown in another tab page
     vim.cmd("tabnew")
@@ -176,6 +184,7 @@ test("util.jump stays in the current tab page", function()
   end)
   vim.api.nvim_set_current_tabpage(first)
   vim.cmd("silent! tabonly")
+  require("lf.config").setup({})
   assert(ok, err)
 end)
 
@@ -268,8 +277,16 @@ local function ws_client(port, headers, path)
     end
     sock:write(hdr .. table.concat(out))
   end
+  --- A masked frame; `fin = false` leaves the message open for more.
+  function c.send_frame(op, payload, fin)
+    local hdr = S.frame_header(op, #payload)
+    local b1 = fin == false and bit.band(hdr:byte(1), 0x7f) or hdr:byte(1)
+    sock:write(string.char(b1, hdr:byte(2) + 128) .. hdr:sub(3) .. "\0\0\0\0" .. payload)
+  end
   function c.close()
-    sock:close()
+    if not sock:is_closing() then
+      sock:close()
+    end
   end
   return c
 end
@@ -315,6 +332,12 @@ test("diagram server: static files, websocket echo, origin checks", function()
     assert(http("/s3cr3t/", "attacker.example"):find("403$"), "DNS rebinding blocked")
     assert(http("/s3cr3t/", "LOCALHOST"):find("viewer"), "host names are case-insensitive")
     assert(http("/s3cr3t/", "[evil:host]"):find("403$"), "only real IPv6 literals")
+    assert(http("/s3cr3t/", "[::1].evil.example"):find("403$"), "nothing after an IPv6 literal")
+    assert(http("/s3cr3t/", "[::1]:8765"):find("viewer"), "IPv6 literal with a port")
+    assert(http("/s3cr3t/", "localhost:x"):find("403$"), "a port is a number")
+    srv:add_redirect("c0de", "/s3cr3t/")
+    assert(http("/o/c0de"):find("302$"), "the one-time link redirects")
+    assert(http("/o/c0de"):find("404$"), "once")
   end
 
   local function status(c)
@@ -348,6 +371,42 @@ test("diagram server: static files, websocket echo, origin checks", function()
   good.close()
   evil.close()
   srv:close()
+
+  -- every fragment counts towards the size limit, the first one too
+  local small = assert(S.start({
+    host = "127.0.0.1",
+    port = 0,
+    root = dir,
+    token = "s3cr3t",
+    max_message = 1000,
+    on_message = function(conn, text)
+      srv:send(conn, "got " .. #text)
+    end,
+  }))
+  srv = small
+  local function client()
+    local c = ws_client(small.port, { origin = "http://127.0.0.1:" .. small.port }, "/s3cr3t/ws")
+    eq(status(c), "101")
+    return c
+  end
+  local fits = client()
+  fits.send_frame(S.OP.text, string.rep("a", 500), false)
+  fits.send_frame(S.OP.cont, string.rep("b", 500), true)
+  vim.wait(3000, function()
+    return #fits.frames == 1
+  end)
+  eq(fits.frames, { "got 1000" }, "a message of the limit, in two fragments")
+  local over = client()
+  over.send_frame(S.OP.text, string.rep("a", 600), false)
+  over.send_frame(S.OP.cont, string.rep("b", 600), true)
+  vim.wait(3000, function()
+    return over.closed
+  end)
+  eq(over.closed, true, "dropped: 1200 bytes in two fragments")
+  eq(over.frames, {})
+  fits.close()
+  over.close()
+  small:close()
 end)
 
 ---------------------------------------------------------------------------
@@ -362,6 +421,7 @@ test("parser compiles from the bundled sources; legacy queries are removed", fun
   vim.fn.writefile({ "; Lingua Franca highlights (old copy)" }, legacy .. "/highlights.scm")
   vim.fn.writefile({ "; Lingua Franca injections (old copy)" }, legacy .. "/injections.scm")
   vim.fn.writefile({ "; my own query" }, legacy .. "/mine.scm")
+  eq(ts.busy(), false, "no other install running (it would answer for this one)")
   local done
   ts.install({ compile = true, force = true, on_done = function(ok)
     done = ok
@@ -488,42 +548,77 @@ test("build: a server that stops mid-build doesn't block the next build", functi
   assert(ok, err)
 end)
 
-test(":LFRestart starts the new server once the old one has exited", function()
+test(":LFRestart: each project once its old server has exited; :LFStop cancels", function()
   local lsp = require("lf.lsp")
-  local saved = { get_clients = vim.lsp.get_clients, start = lsp.start }
-  open(fixtures .. "/Hello.lf")
-  local buf = vim.api.nvim_get_current_buf()
-  local gone, stopped, started = false, 0, {}
-  local function client(id)
+  local util = require("lf.util")
+  local saved = {
+    get_clients = vim.lsp.get_clients,
+    by_id = vim.lsp.get_client_by_id,
+    start_now = lsp._start_now,
+    root = util.project_root,
+  }
+  -- two projects, A and B; A's server is still starting (get_clients only
+  -- lists it when asked for starting ones too)
+  local a, b, late = vim.api.nvim_create_buf(true, false), vim.api.nvim_create_buf(true, false), vim.api.nvim_create_buf(true, false)
+  for buf, name in pairs({ [a] = "/a/src/A.lf", [b] = "/b/src/B.lf", [late] = "/a/src/Late.lf" }) do
+    vim.api.nvim_buf_set_name(buf, name)
+    vim.api.nvim_buf_call(buf, function()
+      vim.cmd("noautocmd setlocal filetype=lf") -- (no real attach)
+    end)
+  end
+  util.project_root = function(buf)
+    return vim.api.nvim_buf_get_name(buf):match("^/(%a)/") == "a" and "/a" or "/b"
+  end
+  local alive = { [1] = true, [2] = true }
+  local stopped = {}
+  local function client(id, root, buf, starting)
     return {
       id = id,
+      root_dir = root,
+      starting = starting,
       attached_buffers = { [buf] = true },
       stop = function()
-        stopped = stopped + 1
+        stopped[#stopped + 1] = id
       end,
     }
   end
-  local clients = { client(1), client(2) } -- two servers sharing a buffer
-  vim.lsp.get_clients = function()
-    return gone and {} or clients
+  local clients = { client(1, "/a", a, true), client(2, "/b", b) }
+  vim.lsp.get_clients = function(filter)
+    return vim.tbl_filter(function(c)
+      return alive[c.id] and (filter._uninitialized or not c.starting)
+    end, clients)
   end
-  lsp.start = function(b)
-    started[#started + 1] = { b = b, gone = gone }
+  vim.lsp.get_client_by_id = function(id)
+    return alive[id] and clients[id] or nil
+  end
+  local started = {}
+  lsp._start_now = function(buf)
+    started[#started + 1] = buf
   end
   local ok, err = pcall(function()
     lsp.restart()
-    eq(stopped, 2)
+    eq(#stopped, 2, "the starting server is stopped too")
+    lsp.start(late) -- opened during the restart, in project A
+    eq(started, {}, "queued, not attached to the exiting server")
     vim.defer_fn(function()
-      gone = true
-    end, 800) -- a server slower to exit than the old fixed 500 ms
+      alive[1] = nil
+    end, 800) -- slower than the old fixed 500 ms
     vim.wait(700)
-    eq(#started, 0, "not started while the old server is exiting")
+    eq(started, {}, "nothing started while the old servers exit")
     assert(vim.wait(1000, function()
-      return #started > 0
-    end), "started after the exit")
-    eq(started, { { b = buf, gone = true } }, "once per buffer")
+      return #started == 2
+    end), "project A started")
+    eq(started, { a, late }, "A's buffers, the late one too, while B's server still exits")
+    lsp.stop() -- cancels the rest of the restart
+    alive[2] = nil
+    vim.wait(300)
+    eq(started, { a, late }, ":LFStop cancelled B's restart")
   end)
-  vim.lsp.get_clients, lsp.start = saved.get_clients, saved.start
+  vim.lsp.get_clients, vim.lsp.get_client_by_id = saved.get_clients, saved.by_id
+  lsp._start_now, util.project_root = saved.start_now, saved.root
+  for _, buf in ipairs({ a, b, late }) do
+    vim.api.nvim_buf_delete(buf, { force = true })
+  end
   assert(ok, err)
 end)
 
@@ -654,6 +749,62 @@ test("diagram: viewer URLs for IPv6 hosts", function()
   assert(ok, err)
 end)
 
+test("diagram: the browser is opened with a one-time link, not the token", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = {
+    require_client = lsp.require_client,
+    get_client = lsp.get_client,
+    ensure = assets.ensure,
+    ui_open = vim.ui.open,
+  }
+  lsp.require_client = function()
+    return { notify = function() end }
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  local opened = {}
+  vim.ui.open = function(u)
+    opened[#opened + 1] = u
+    return {}, nil
+  end
+  local ok, err = pcall(function()
+    config.setup({ diagram = { port = 0, no_browser = false } })
+    open(fixtures .. "/Hello.lf")
+    D.open("browser")
+    local url = assert(D.url())
+    local token = url:match("/(%x+)/$")
+    eq(#opened, 1)
+    assert(opened[1]:find("^http://127%.0%.0%.1:%d+/o/%x+$"), "a one-time link: " .. opened[1])
+    assert(not opened[1]:find(token, 1, true), "without the token")
+    if vim.fn.executable("curl") == 1 then
+      local function head(u)
+        local res
+        vim.system({ "curl", "-sI", u }, { text = true }, function(r)
+          res = r.stdout or ""
+        end)
+        vim.wait(5000, function()
+          return res ~= nil
+        end)
+        return res
+      end
+      local first = head(opened[1])
+      assert(first:find("^HTTP/1.1 302") and first:find("Location: /" .. token .. "/", 1, true), first)
+      assert(head(opened[1]):find("^HTTP/1.1 404"), "used up")
+    end
+  end)
+  D.close()
+  lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
+  vim.ui.open = saved.ui_open
+  config.setup({})
+  assert(ok, err)
+end)
+
 test("diagram: after a jump the server forgets the selection, so a re-click jumps again", function()
   local D = require("lf.diagram")
   local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
@@ -683,9 +834,8 @@ test("diagram: after a jump the server forgets the selection, so a re-click jump
     -- the address listened on, not "localhost" (browsers try ::1 first)
     local token = D.url():match("^http://127%.0%.0%.1:%d+/(%x+)/$")
     assert(token and #token == 32, "the URL carries a 32-digit token: " .. D.url())
-    local file = vim.fn.stdpath("state") .. "/lf-diagram-token"
-    eq(vim.uv.fs_stat(file).mode % 512, tonumber("600", 8), "the token file is private")
-    eq(D.token(), token, "the token is kept (tabs reconnect after a restart)")
+    eq(vim.uv.fs_stat(vim.fn.stdpath("state") .. "/lf-diagram-token"), nil, "the token is not stored")
+    assert(D.new_token() ~= token, "a new one each time")
     vim.wait(3000, function()
       return tab.status ~= nil
     end)
@@ -1055,7 +1205,9 @@ test("kitty: frames swap without blanking; file transfer", function()
     local f = assert(io.open(path, "rb"))
     eq(f:read("*a"), vim.base64.decode(a), "file holds the PNG")
     f:close()
-    eq(vim.uv.fs_stat(path).mode % 512, tonumber("600", 8), "only the user can read frames")
+    if vim.fn.has("win32") == 0 then
+      eq(vim.uv.fs_stat(path).mode % 512, tonumber("600", 8), "only the user can read frames")
+    end
     -- every frame gets a new random name; old unread ones don't pile up
     local paths = { [path] = true }
     for _ = 1, 12 do
@@ -1139,9 +1291,13 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   -- A page that reports mouse events and its user agent over the WebSocket.
   local dir = tmp .. "/page"
   vim.fn.mkdir(dir, "p")
+  -- (the viewer's own WebSocket URL, from html/src/main.ts)
+  local main_ts = assert(require("lf.util").read_file(root .. "/html/src/main.ts"))
+  local ws_url = assert(main_ts:match("new DiagramConnection%((`[^`]+`)"), "main.ts: WebSocket URL")
   vim.fn.writefile({
     "<html><body style='margin:0;background:#3a6'><div id='header' style='height:45px'>x</div><script>",
-    "const ws = new WebSocket('ws://' + location.host + location.pathname.replace(/[^/]*$/, '') + 'ws');",
+    "const scheme = location.protocol === 'https:' ? 'wss' : 'ws';",
+    "const ws = new WebSocket(" .. ws_url .. ");",
     "const send = (o) => ws.readyState === 1 ? ws.send(JSON.stringify(o)) : ws.addEventListener('open', () => ws.send(JSON.stringify(o)));",
     "const header = () => getComputedStyle(document.getElementById('header')).display;",
     "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight, animate: window.lfNvim && window.lfNvim.animate }));",

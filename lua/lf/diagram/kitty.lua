@@ -275,17 +275,12 @@ end
 ---@return string? path
 local function write_frame(data)
   for _ = 1, 3 do
-    local ok, rnd = pcall(vim.uv.random, 8)
-    if not ok or not rnd then
+    local rnd = require("lf.util").random_hex(8)
+    if not rnd then
       return nil
     end
     -- the name must contain "tty-graphics-protocol" for the terminal to delete it
-    local path = ("%s/lf-nvim-tty-graphics-protocol-%s.png"):format(
-      frame_dir(),
-      (rnd:gsub(".", function(c)
-        return ("%02x"):format(c:byte())
-      end))
-    )
+    local path = ("%s/lf-nvim-tty-graphics-protocol-%s.png"):format(frame_dir(), rnd)
     local fd = vim.uv.fs_open(path, "wx", tonumber("600", 8)) -- O_CREAT|O_EXCL: never an existing file or link
     if fd then
       local wrote = vim.uv.fs_write(fd, data, 0)

@@ -93,8 +93,33 @@ local handlers = {
 --- Start (or reuse) the language server for `bufnr`.
 ---@param bufnr? integer
 ---@return integer? client_id
+-- A restart in progress: per old server, the buffers to start a new one for
+-- once it has exited.
+---@type { groups: { id: integer, root?: string, bufs: integer[] }[] }?
+local restarting
+local restart_gen = 0
+
+---@param bufnr? integer
 function M.start(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
+  if restarting and util.is_lf(bufnr) then
+    -- (its project's old server is still exiting: vim.lsp.start would attach
+    -- the buffer to it; the restart starts it with the others)
+    local root = util.project_root(bufnr)
+    for _, g in ipairs(restarting.groups) do
+      if g.root == root then
+        if not vim.tbl_contains(g.bufs, bufnr) then
+          g.bufs[#g.bufs + 1] = bufnr
+        end
+        return
+      end
+    end
+  end
+  return M._start_now(bufnr)
+end
+
+---@param bufnr integer
+function M._start_now(bufnr)
   if not util.is_lf(bufnr) or vim.bo[bufnr].buftype ~= "" then
     return
   end
@@ -166,8 +191,15 @@ function M.require_client(bufnr)
   return client
 end
 
+--- LF clients, also those still starting (get_clients leaves them out).
+local function all_clients()
+  return vim.lsp.get_clients({ name = M.NAME, _uninitialized = true })
+end
+
 function M.stop()
-  for _, client in ipairs(vim.lsp.get_clients({ name = M.NAME })) do
+  restart_gen = restart_gen + 1 -- (cancels a restart waiting for old servers)
+  restarting = nil
+  for _, client in ipairs(all_clients()) do
     client:stop()
   end
 end
@@ -175,44 +207,60 @@ end
 local RESTART_POLL_MS = 50
 local RESTART_TIMEOUT_MS = 10000
 
---- Stop the servers and start new ones for their buffers once the old ones
---- are gone (vim.lsp.start would attach to a server that is still exiting).
+--- Stop the servers and start new ones for their buffers, each project once
+--- its old server has exited (vim.lsp.start would attach to an exiting one).
 function M.restart()
-  local bufs, seen, old = {}, {}, {}
-  for _, client in ipairs(vim.lsp.get_clients({ name = M.NAME })) do
-    old[client.id] = true
+  restart_gen = restart_gen + 1
+  local gen = restart_gen
+  local groups = {}
+  for _, client in ipairs(all_clients()) do
+    local g = { id = client.id, root = client.root_dir, bufs = {} }
     for b in pairs(client.attached_buffers) do
-      if not seen[b] then
-        seen[b] = true
-        bufs[#bufs + 1] = b
-      end
+      g.bufs[#g.bufs + 1] = b
     end
+    groups[#groups + 1] = g
     client:stop(true)
   end
   M._warned = false
-  if #bufs == 0 and util.is_lf(0) then
-    bufs = { vim.api.nvim_get_current_buf() }
+  if #groups == 0 then
+    restarting = nil
+    if util.is_lf(0) then
+      M._start_now(vim.api.nvim_get_current_buf())
+    end
+    return
   end
-  local function start()
-    for _, b in ipairs(bufs) do
-      if vim.api.nvim_buf_is_valid(b) then
-        M.start(b)
+  restarting = { groups = groups }
+  local started, waited = {}, 0
+  local function poll()
+    if gen ~= restart_gen then
+      return -- :LFStop or another :LFRestart since
+    end
+    local left = {}
+    for _, g in ipairs(restarting.groups) do
+      if vim.lsp.get_client_by_id(g.id) then
+        left[#left + 1] = g
+      else
+        for _, b in ipairs(g.bufs) do
+          if not started[b] and vim.api.nvim_buf_is_valid(b) then
+            started[b] = true
+            M._start_now(b)
+          end
+        end
       end
     end
-  end
-  local function exiting()
-    return vim.iter(vim.lsp.get_clients({ name = M.NAME })):any(function(c)
-      return old[c.id]
-    end)
-  end
-  local waited = 0
-  local function poll()
-    if not exiting() then
-      return start()
+    restarting.groups = left
+    if #left == 0 then
+      restarting = nil
+      return
     end
     if waited >= RESTART_TIMEOUT_MS then
+      restarting = nil
+      local roots = vim.tbl_map(function(g)
+        return vim.fn.fnamemodify(g.root or "?", ":~")
+      end, left)
       return util.warn(
-        ("The old Lingua Franca language server has not exited after %d s; try :LFRestart again."):format(
+        ("The Lingua Franca language server of %s has not exited after %d s; run :LFRestart again."):format(
+          table.concat(roots, ", "),
           RESTART_TIMEOUT_MS / 1000
         )
       )

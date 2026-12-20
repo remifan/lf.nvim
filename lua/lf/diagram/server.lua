@@ -76,6 +76,7 @@ end
 
 local CHUNK = 4096
 local MAX_MESSAGE = 32 * 1024 * 1024 -- bytes buffered for one message
+local MAX_FRAGMENTS = 4096
 
 local function unmask(data, m1, m2, m3, m4)
   local mask = { m1, m2, m3, m4 }
@@ -169,11 +170,12 @@ local function host_allowed(headers, extra_host)
     return false
   end
   host = host:lower()
-  local v6 = host:match("^%[([%x:%.]+)%]")
+  -- [IPv6 literal] or name, then an optional port, and nothing else
+  local v6 = host:match("^%[([%x:%.]+)%]:%d+$") or host:match("^%[([%x:%.]+)%]$")
   if v6 then
-    return v6:find(":", 1, true) ~= nil -- IPv6 literal
+    return v6:find(":", 1, true) ~= nil and not v6:find(":::", 1, true)
   end
-  local name = host:match("^([^:]+)")
+  local name = host:match("^([^:%[%]]+):%d+$") or host:match("^([^:%[%]]+)$")
   if not name then
     return false
   end
@@ -188,7 +190,7 @@ local function http_response(status, ctype, body)
       status,
       ctype,
       #body
-    ) .. "X-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+    ) .. "X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
     body,
   }
 end
@@ -212,6 +214,7 @@ end
 ---@field port integer
 ---@field root string            directory with the static files
 ---@field token? string          secret path prefix: only /<token>/... is served
+---@field max_message? integer   bytes one message may take (default 32 MiB)
 ---@field on_open? fun(conn: lf.ws.Conn)
 ---@field on_message fun(conn: lf.ws.Conn, text: string)
 ---@field on_close? fun(conn: lf.ws.Conn)
@@ -227,7 +230,8 @@ local next_id = 0
 ---@param opts lf.ws.Opts
 ---@return lf.ws.Server? server, string? err
 function M.start(opts)
-  local self = setmetatable({ opts = opts, conns = {}, cache = {} }, Server)
+  local self = setmetatable({ opts = opts, conns = {}, cache = {}, redirects = {} }, Server)
+  self.max_message = opts.max_message or MAX_MESSAGE
   local tcp = assert(vim.uv.new_tcp())
   local ok, err = tcp:bind(opts.host, opts.port)
   if not ok then
@@ -320,6 +324,16 @@ function Server:_serve_static(conn, method, target, headers)
   if method ~= "GET" and method ~= "HEAD" then
     return self:_write(conn, http_response("405 Method Not Allowed", "text/plain", "method not allowed"), true)
   end
+  local code = target:match("^/o/(%x+)$")
+  local redirect = code and self.redirects[code]
+  if redirect then
+    self.redirects[code] = nil -- one use
+    if vim.uv.now() <= redirect.expires then
+      local resp = http_response("302 Found", "text/plain", "")
+      resp[1] = resp[1]:gsub("\r\n\r\n$", ("\r\nLocation: %s\r\n\r\n"):format(redirect.location))
+      return self:_write(conn, resp, true)
+    end
+  end
   local path, bare = self:_strip_token(target)
   if bare then
     local resp = http_response("301 Moved Permanently", "text/plain", "")
@@ -408,7 +422,7 @@ function Server:_process(conn)
     end
   end
 
-  if #conn.buf > MAX_MESSAGE then -- (a viewer never sends anything near this)
+  if #conn.buf > self.max_message + 14 then -- (a viewer never sends anything near this)
     return self:_drop(conn)
   end
   local pos = 1
@@ -432,15 +446,15 @@ function Server:_on_frame(conn, f)
     return self:_write(conn, { M.frame_header(OP.close, #f.payload), f.payload }, true)
   end
   if f.op == OP.text or f.op == OP.binary then
-    conn.frag = { op = f.op, parts = { f.payload } }
-  elseif f.op == OP.cont and conn.frag then
-    table.insert(conn.frag.parts, f.payload)
-    conn.frag.size = (conn.frag.size or 0) + #f.payload
-    if conn.frag.size > MAX_MESSAGE then
-      return self:_drop(conn)
-    end
-  else
+    conn.frag = { op = f.op, parts = {}, size = 0 }
+  elseif not (f.op == OP.cont and conn.frag) then
     return self:_drop(conn) -- protocol error
+  end
+  -- every fragment counts, the first one too; and not endless empty ones
+  conn.frag.size = conn.frag.size + #f.payload
+  table.insert(conn.frag.parts, f.payload)
+  if conn.frag.size > self.max_message or #conn.frag.parts > MAX_FRAGMENTS then
+    return self:_drop(conn)
   end
   if f.fin then
     local text = table.concat(conn.frag.parts)
@@ -451,6 +465,16 @@ function Server:_on_frame(conn, f)
       end
     end)
   end
+end
+
+--- Make /o/<code> redirect once to `location`, within a minute: a link that
+--- is worthless once the browser has followed it.
+---@param code string
+---@param location string
+---@return boolean
+function Server:add_redirect(code, location)
+  self.redirects[code] = { location = location, expires = vim.uv.now() + 60000 }
+  return true
 end
 
 --- Send a text message.

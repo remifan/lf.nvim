@@ -71,25 +71,46 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0 # (superseded.sh compares with main)
 
+      - name: Superseded by a newer commit?
+        id: current
+        run: |
+          if .github/scripts/superseded.sh tree-sitter-lf/src tree-sitter-lf/grammar.js queries \
+              .github/workflows/build-treesitter.yml .github/scripts; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # (outside the checkout: build output must not replace the scripts this
+      # job runs with a write token)
       - uses: actions/download-artifact@v8
+        if: steps.current.outputs.publish == 'true'
         with:
-          path: artifacts
+          path: ${{ runner.temp }}/artifacts
           merge-multiple: true
 
       # The plugin compares this stamp with its own grammar to decide whether a
       # pre-built parser matches the installed plugin version (lua/lf/treesitter.lua).
-      - name: Stamp and package queries
+      - name: Check, stamp and package queries
+        if: steps.current.outputs.publish == 'true'
         run: |
-          cat tree-sitter-lf/grammar.js tree-sitter-lf/src/scanner.c | sha256sum | cut -d' ' -f1 > artifacts/treesitter.stamp
+          out="$RUNNER_TEMP/artifacts"
+          expected="treesitter-darwin-arm64.so treesitter-darwin-x64.so treesitter-linux-arm64.so treesitter-linux-x64.so treesitter-win-arm64.dll treesitter-win-x64.dll"
+          got=$(cd "$out" && printf '%s ' * | sed 's/ $//')
+          [ "$got" = "$expected" ] || { echo "::error::unexpected artifact files: $got"; exit 1; }
+          cat tree-sitter-lf/grammar.js tree-sitter-lf/src/scanner.c | sha256sum | cut -d' ' -f1 > "$out/treesitter.stamp"
           # queries.zip is kept for plugin versions that predate queries/lf/
-          (cd queries/lf && zip -r ../../artifacts/queries.zip .)
+          (cd queries/lf && zip -r "$out/queries.zip" .)
 
       - uses: actions/attest-build-provenance@v4
+        if: steps.current.outputs.publish == 'true'
         with:
-          subject-path: artifacts/*
+          subject-path: ${{ runner.temp }}/artifacts/*
 
       - name: Publish
+        if: steps.current.outputs.publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .github/scripts/publish.sh artifacts/*
+        run: .github/scripts/publish.sh "$RUNNER_TEMP"/artifacts/*

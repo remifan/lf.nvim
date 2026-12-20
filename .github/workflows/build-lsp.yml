@@ -103,8 +103,10 @@ jobs:
     needs: [check, build]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    # one group per version: requests for different versions don't replace
+    # each other while waiting
     concurrency:
-      group: publish-${{ github.workflow }}
+      group: publish-lsp-${{ needs.check.outputs.version }}
     permissions:
       contents: write
       id-token: write
@@ -116,26 +118,37 @@ jobs:
         with:
           persist-credentials: false
 
+      # (outside the checkout: the build's output must not replace the
+      # scripts this job runs with a write token)
       - uses: actions/download-artifact@v8
         with:
           name: lsp-jar
+          path: ${{ runner.temp }}/dist
+
+      - name: Check the artifact
+        run: |
+          [ "$(ls -A "$RUNNER_TEMP/dist")" = "$JAR_NAME" ] || { echo "::error::unexpected files in the artifact"; exit 1; }
+          unzip -tq "$RUNNER_TEMP/dist/$JAR_NAME" >/dev/null
 
       - uses: actions/attest-build-provenance@v4
         with:
-          subject-path: ${{ env.JAR_NAME }}
+          subject-path: ${{ runner.temp }}/dist/${{ env.JAR_NAME }}
 
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: .github/scripts/publish.sh "$JAR_NAME"
+        run: .github/scripts/publish.sh "$RUNNER_TEMP/dist/$JAR_NAME"
 
   # Checksums for files published before checksums existed (older jars).
   checksums:
-    needs: [check, publish]
-    if: always() && github.ref == 'refs/heads/main' && needs.check.result == 'success' && needs.publish.result != 'failure'
+    needs: [check, build, publish]
+    # (also when nothing was built; not after a failure or cancellation)
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.check.result == 'success' && needs.build.result != 'failure' && needs.publish.result != 'failure'
     runs-on: ubuntu-latest
     concurrency:
-      group: publish-${{ github.workflow }}-checksums
+      group: publish-lsp-checksums
     permissions:
       contents: write
     steps:

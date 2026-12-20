@@ -89,12 +89,14 @@ end
 ---@param cb fun(err?: string, current?: boolean)
 function M.download(cb)
   local dir = M.download_dir()
-  local archive = vim.fs.joinpath(vim.fn.stdpath("cache"), "lf-diagram-viewer.tar.gz")
+  -- (names of their own: another Neovim may be updating the viewer too)
+  local id = util.random_hex(6) or tostring(vim.fn.getpid())
+  local archive = vim.fs.joinpath(vim.fn.stdpath("cache"), ("lf-diagram-viewer.%s.tar.gz"):format(id))
   util.download(util.ARTIFACTS_URL .. "/diagram-viewer.tar.gz", archive, function(err)
     if err then
       return cb(err)
     end
-    local staging = dir .. ".new"
+    local staging = ("%s.%s.new"):format(dir, id)
     vim.fn.delete(staging, "rf")
     vim.fn.mkdir(staging, "p")
     util.run({ "tar", "-xzf", archive, "-C", staging }, {}, function(res)
@@ -106,8 +108,12 @@ function M.download(cb)
       vim.fn.delete(dir, "rf")
       local ok, rerr = util.replace(staging, dir)
       if not ok then
+        -- (fine if another Neovim just put the same viewer there)
+        local staged = stamp_of(staging)
         vim.fn.delete(staging, "rf")
-        return cb(("could not install the diagram viewer in %s: %s"):format(dir, rerr))
+        if not (staged and complete(dir) and stamp_of(dir) == staged) then
+          return cb(("could not install the diagram viewer in %s: %s"):format(dir, rerr))
+        end
       end
       cb(nil, stamp_of(dir) == M.expected_stamp())
     end)

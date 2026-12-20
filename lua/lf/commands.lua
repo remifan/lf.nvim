@@ -10,6 +10,13 @@ local function args_of(o)
   return o.fargs
 end
 
+--- The viewer's URL without its secret part (:LFInfo output gets pasted into
+--- bug reports).
+local function diagram_info()
+  local url = package.loaded["lf.diagram"] and require("lf.diagram").url()
+  return url and (url:gsub("/%x+/$", "/<token>/ (:LFDiagramStatus shows it)")) or "not running"
+end
+
 function M.info()
   local util = require("lf.util")
   local cfg = require("lf.config").options
@@ -27,7 +34,7 @@ function M.info()
     "Parser:      " .. (ts.is_current() and "up to date" or ts.is_installed() and "outdated" or "not installed"),
     "LSP:         " .. (client and ("running, root " .. vim.fn.fnamemodify(client.root_dir or "?", ":~")) or "not running"),
     "LSP jar:     " .. (jar and (vim.fn.fnamemodify(jar, ":~") .. " (" .. source .. ")") or "not found"),
-    "Diagram:     " .. (package.loaded["lf.diagram"] and require("lf.diagram").url() or "not running"),
+    "Diagram:     " .. diagram_info(),
     "Indent:      " .. cfg.syntax.indent.size .. (cfg.syntax.indent.use_tabs and " (tabs)" or " (spaces)"),
   }
   util.notify(table.concat(lines, "\n"))

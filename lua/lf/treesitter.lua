@@ -161,6 +161,11 @@ local waiters = {} ---@type fun(ok: boolean)[]
 --- Install (or update) the parser.
 ---@param opts? { force?: boolean, compile?: boolean, on_done?: fun(ok: boolean) }
 ---   compile: build from the bundled sources instead of downloading
+--- An install is running.
+function M.busy()
+  return installing
+end
+
 function M.install(opts)
   opts = opts or {}
   if opts.on_done then
@@ -183,7 +188,7 @@ function M.install(opts)
   installing = true
   local was_loaded = vim._ts_has_language and vim._ts_has_language("lf")
   local target = M.parser_path()
-  local tmp = target .. ".tmp"
+  local tmp = ("%s.%s.tmp"):format(target, util.random_hex(6) or vim.fn.getpid()) -- (one per install)
 
   local function done(err, note, fallback)
     installing = false
