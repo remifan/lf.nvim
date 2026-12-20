@@ -85,11 +85,15 @@ function M.url()
   if not state.server then
     return nil
   end
-  -- (all interfaces: "localhost" reaches them over IPv4 and IPv6; only ::1:
-  -- localhost may resolve to 127.0.0.1, which that server doesn't listen on)
+  -- The address the server listens on, not "localhost": browsers resolve
+  -- that to ::1 first, and where IPv6 loopback connections are dropped
+  -- rather than refused (some firewall setups), the page's WebSocket hangs
+  -- there instead of falling back to 127.0.0.1.
   local host = config.diagram.host
-  if host == "0.0.0.0" or host == "127.0.0.1" or host == "::" then
-    host = "localhost"
+  if host == "localhost" or host == "0.0.0.0" then
+    host = "127.0.0.1"
+  elseif host == "::" then
+    host = "[::1]"
   elseif host:find(":", 1, true) then
     host = "[" .. host .. "]" -- IPv6 literal
   end

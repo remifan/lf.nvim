@@ -115,22 +115,21 @@ function M.download(cb)
 end
 
 local pending ---@type fun(dir?: string)[]?
-local refreshed = false
 
---- Make sure a viewer is available; calls `cb(dir)` (dir is nil on failure).
+--- Make sure a viewer matching this plugin version is available; calls
+--- `cb(dir)` (dir is nil on failure). A viewer from another version is
+--- replaced first, not used meanwhile: the page and Neovim must speak the
+--- same protocol (a viewer from before the secret path can't connect).
 ---@param opts { force?: boolean }
 ---@param cb fun(dir?: string)
 function M.ensure(opts, cb)
   local dir, current = M.find()
-  if dir and not opts.force then
-    if not current and not refreshed then
-      -- Usable, but older than this plugin version: refresh in the background.
-      refreshed = true
-      vim.schedule(function()
-        M.ensure({ force = true }, function() end)
-      end)
-    end
+  if dir and current and not opts.force then
     return cb(dir)
+  end
+  local outdated = not opts.force and dir or nil
+  if outdated then
+    util.notify("Updating the diagram viewer for this plugin version ...")
   end
   if pending then
     table.insert(pending, cb)
@@ -158,6 +157,15 @@ function M.ensure(opts, cb)
       if not derr then
         util.warn("Using a pre-built diagram viewer that may not match this plugin version (" .. berr .. ").")
         return finish(M.download_dir())
+      end
+      if outdated then
+        util.warn(
+          ("Could not update the diagram viewer (%s; %s); using the installed one, which may not connect."):format(
+            derr,
+            berr
+          )
+        )
+        return finish(outdated)
       end
       finish(nil, derr .. "; " .. berr)
     end)

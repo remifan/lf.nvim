@@ -62,9 +62,9 @@ See `:help lf-commands` for the rest.
 **Diagrams.** `:LFDiagram` serves the KLighD viewer from Neovim itself (no
 sidecar process). Clicking an element jumps to its code. Moving the cursor selects
 the element in the diagram; like in VS Code, turn this on with the sidebar's
-*Text Selects Diagram* or `:LFDiagramSync`. The viewer listens on localhost
+*Text Selects Diagram* or `:LFDiagramSync`. The viewer listens on 127.0.0.1
 only, under a secret path (`:LFDiagramStatus` shows the URL); over SSH, forward
-the port (`ssh -L 8765:localhost:8765 …`).
+the port (`ssh -L 8765:127.0.0.1:8765 …`).
 
 With `:LFDiagram split` (or `float`) the same viewer runs in a headless Chrome
 and is drawn in a Neovim window with the kitty graphics protocol, mouse and

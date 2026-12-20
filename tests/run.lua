@@ -564,6 +564,44 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   eq(vim.api.nvim_get_hl(0, { name = "LfDiagramJump" }).link, "Visual", "flash highlight survives :colorscheme")
 end)
 
+test("diagram: a viewer from another plugin version is updated before it is used", function()
+  local assets = require("lf.diagram.assets")
+  local saved = { find = assets.find, download = assets.download, build = assets.build }
+  local calls = {}
+  assets.find = function()
+    return "/old/viewer", false -- installed, but its stamp doesn't match
+  end
+  local function run()
+    local got = "none"
+    assets.ensure({}, function(dir)
+      got = dir
+    end)
+    vim.wait(2000, function()
+      return got ~= "none"
+    end)
+    return got
+  end
+  local ok, err = pcall(function()
+    assets.download = function(cb)
+      calls[#calls + 1] = "download"
+      cb(nil, true)
+    end
+    eq(run(), assets.download_dir(), "the updated viewer, not the old one")
+    eq(calls, { "download" }, "updated before use")
+    -- no update possible: the old one, with a warning
+    assets.download = function(cb)
+      cb("offline")
+    end
+    assets.build = function(cb)
+      cb("npm is not installed")
+    end
+    eq(run(), "/old/viewer")
+    assert(messages[#messages]:find("Could not update the diagram viewer", 1, true), messages[#messages])
+  end)
+  assets.find, assets.download, assets.build = saved.find, saved.download, saved.build
+  assert(ok, err)
+end)
+
 test("diagram: viewer URLs for IPv6 hosts", function()
   local D = require("lf.diagram")
   local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
@@ -604,12 +642,12 @@ test("diagram: viewer URLs for IPv6 hosts", function()
       return
     end
     local url, page = url_for("::1")
-    assert(url and url:find("^http://%[::1%]:%d+/%x+/$"), "a bracketed ::1, not localhost: " .. tostring(url))
+    assert(url and url:find("^http://%[::1%]:%d+/%x+/$"), "a bracketed ::1: " .. tostring(url))
     if page then
       assert(page:find("viewer"), "served at that URL")
     end
     url = url_for("::")
-    assert(url and url:find("^http://localhost:%d+/"), "all interfaces: localhost: " .. tostring(url))
+    assert(url and url:find("^http://%[::1%]:%d+/"), "all interfaces (IPv6): [::1]: " .. tostring(url))
   end)
   lsp.require_client, lsp.get_client, assets.ensure = saved.require_client, saved.get_client, saved.ensure
   config.setup({})
@@ -642,7 +680,8 @@ test("diagram: after a jump the server forgets the selection, so a re-click jump
     D.open("browser")
     local port = tonumber(D.url():match(":(%d+)"))
     local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port }, D.url():match("^http://[^/]+(/.*)$") .. "ws")
-    local token = D.url():match("^http://localhost:%d+/(%x+)/$")
+    -- the address listened on, not "localhost" (browsers try ::1 first)
+    local token = D.url():match("^http://127%.0%.0%.1:%d+/(%x+)/$")
     assert(token and #token == 32, "the URL carries a 32-digit token: " .. D.url())
     local file = vim.fn.stdpath("state") .. "/lf-diagram-token"
     eq(vim.uv.fs_stat(file).mode % 512, tonumber("600", 8), "the token file is private")

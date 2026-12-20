@@ -216,12 +216,12 @@ LfDiagramJump   Flash of the element jumped to from the diagram.
 
 The server listens on `diagram.host` and accepts requests only for local host
 names, from its own origin, and under a secret path: the URL is
-`http://localhost:8765/<token>/` (|:LFDiagramStatus| shows it), so other users
+`http://127.0.0.1:8765/<token>/` (|:LFDiagramStatus| shows it), so other users
 of the machine cannot use the viewer to reach your language server. The token
 is kept in `stdpath("state")/lf-diagram-token` (readable by you only), so open
 tabs reconnect after Neovim restarts; delete the file for a new one. Over SSH
 forward the port: >sh
-    ssh -L 8765:localhost:8765 host
+    ssh -L 8765:127.0.0.1:8765 host
 <
 Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
 `stdpath("log")/lf-diagram.log` (and the headless browser's output to
