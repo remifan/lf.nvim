@@ -14,7 +14,8 @@ Neovim support for [Lingua Franca](https://www.lf-lang.org/) (v0.13.0, `.lf` and
 ## Requirements
 
 - Neovim 0.11+
-- `curl`, or a C compiler to build the parser locally
+- `curl` to download the pre-built parser (Linux, macOS and Windows; x64 and arm64),
+  or a C compiler to build it locally
 - Java 17+ for the language server (Linux/macOS)
 
 ## Installation
@@ -25,6 +26,8 @@ vim.pack.add({ "https://github.com/remifan/lf.nvim" })  -- or { "remifan/lf.nvim
 
 No setup is required: the parser installs itself when you first open an LF file.
 Install the language server once with `:LFLspInstall`, then check `:checkhealth lf`.
+It installs the server of the newest LF release; for a project on an older `lfc`,
+install the matching one (`:LFLspInstall 0.12.1`), or pick one with `:LFLspInstall!`.
 
 ## Configuration
 
@@ -62,7 +65,9 @@ only; over SSH, forward the port (`ssh -L 8765:localhost:8765 …`).
 
 With `:LFDiagram split` (or `float`) the same viewer runs in a headless Chrome
 and is drawn in a Neovim window with the kitty graphics protocol, mouse and
-keyboard included. This needs kitty or Ghostty (tmux works with
+keyboard included. The float stays open when a click jumps to the code, and can
+be docked to a side (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l`
+dock it and `m` centres it. This needs kitty or Ghostty (tmux works with
 `allow-passthrough on`) and Chrome/Chromium; see `:help lf-diagram-nvim`.
 
 ## Development
@@ -83,8 +88,10 @@ python3 -m xtext2ts --xtext LinguaFranca.xtext --output tree-sitter-lf/grammar.j
 nvim --headless -u NONE -i NONE -l tests/run.lua   # tests
 ```
 
-CI checks the grammar against all upstream test programs and publishes the parser,
-language server and viewer to the [`artifacts`](https://github.com/remifan/lf.nvim/releases/tag/artifacts) release.
+CI checks the grammar against all upstream test programs and publishes to the
+[`artifacts`](https://github.com/remifan/lf.nvim/releases/tag/artifacts) release: the parser
+for each platform, a language server jar for each LF release (older ones are kept), and
+the diagram viewer.
 
 ## License
 
