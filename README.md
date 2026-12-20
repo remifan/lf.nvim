@@ -4,6 +4,8 @@ Neovim support for [Lingua Franca](https://www.lf-lang.org/) (v0.13.0, `.lf` and
 
 ![lf.nvim demo](assets/preview.gif)
 
+<sub>The demos use the Neovim setup and theme from [remifan/dotconfig](https://github.com/remifan/dotconfig).</sub>
+
 - Tree-sitter highlighting, with `{= … =}` code blocks highlighted in the target language
 - The LF language server: diagnostics, completion, hover, go-to-definition, …
 - Build and run programs, with errors in the quickfix list
@@ -69,6 +71,8 @@ keyboard included. The float stays open when a click jumps to the code, and can
 be docked to a side (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l`
 dock it and `m` centres it. This needs kitty or Ghostty (tmux works with
 `allow-passthrough on`) and Chrome/Chromium; see `:help lf-diagram-nvim`.
+
+![The diagram inside Neovim: click to jump to the code, double-click to expand, dock the float](assets/diagram-nvim.gif)
 
 ## Development
 
