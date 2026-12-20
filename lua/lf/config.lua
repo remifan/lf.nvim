@@ -110,7 +110,8 @@ local function migrate(opts)
   if opts.build and opts.build.show_progress == false then
     opts.build.progress = false
   end
-  if opts.ui and opts.ui.progress_style and opts.build and opts.build.progress == nil then
+  if opts.ui and opts.ui.progress_style and (opts.build == nil or opts.build.progress == nil) then
+    opts.build = opts.build or {}
     opts.build.progress = opts.ui.progress_style
   end
   if opts.build then

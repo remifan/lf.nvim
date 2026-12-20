@@ -56,6 +56,7 @@ function M.launch(opts)
   local stdin, stdout, stderr = uv.new_pipe(false), uv.new_pipe(false), uv.new_pipe(false)
   local to_chrome, from_chrome = uv.new_pipe(false), uv.new_pipe(false)
   local self = setmetatable({ next_id = 0, pending = {}, opts = opts, profile = profile }, Chrome)
+  local log ---@type file*?
   local proc, pid = uv.spawn(bin, {
     args = {
       "--headless=new",
@@ -75,13 +76,25 @@ function M.launch(opts)
     },
     stdio = { stdin, stdout, stderr, to_chrome, from_chrome },
   }, function(code)
-    for _, p in ipairs({ stdin, stdout, stderr, to_chrome, from_chrome }) do
+    for _, p in ipairs({ stdin, stdout, stderr, to_chrome, from_chrome, self.proc }) do
       if not p:is_closing() then
         p:close()
       end
     end
+    if log then
+      log:close()
+      log = nil
+    end
     self.closed = true
     vim.schedule(function()
+      -- requests the browser will never answer
+      local pending = self.pending
+      self.pending = {}
+      for _, cb in pairs(pending) do
+        if cb then
+          cb({ message = "the browser exited" }, nil)
+        end
+      end
       vim.fn.delete(profile, "rf")
       if opts.on_exit then
         opts.on_exit(code)
@@ -96,7 +109,7 @@ function M.launch(opts)
   end
   self.proc, self.pipe = proc, to_chrome
   -- Browser output goes to stdpath("log")/lf-chrome.log with vim.g.lf_diagram_debug.
-  local log = vim.g.lf_diagram_debug and io.open(vim.fs.joinpath(vim.fn.stdpath("log"), "lf-chrome.log"), "a")
+  log = vim.g.lf_diagram_debug and io.open(vim.fs.joinpath(vim.fn.stdpath("log"), "lf-chrome.log"), "a") or nil
   local function drain(_, data)
     if log and data then
       log:write(data)

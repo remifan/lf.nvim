@@ -91,8 +91,16 @@ function M.url()
   return ("http://%s:%d/"):format(host, state.server.port)
 end
 
+--- The server the diagrams talk to: the one they were set up with, else the
+--- one of the diagram's file (not any LF server: with two projects open that
+--- could be the other project's).
 local function lsp_client()
-  return require("lf.lsp").get_client()
+  local client = state.lsp_client_id and vim.lsp.get_client_by_id(state.lsp_client_id)
+  if client and not client:is_stopped() then
+    return client
+  end
+  local bufnr = state.uri and vim.fn.bufnr(vim.uri_to_fname(state.uri)) or -1
+  return require("lf.lsp").get_client(bufnr > 0 and bufnr or nil)
 end
 
 --- Current navigation preferences; code → diagram starts from `diagram.sync_cursor`.
@@ -349,6 +357,16 @@ function M.on_server_action(message)
   end
 end
 
+--- Drop a jump still waiting for a possible double-click.
+function M.cancel_pending_jump()
+  local timer = state.pending_jump
+  state.pending_jump = nil
+  if timer and not timer:is_closing() then
+    timer:stop()
+    timer:close()
+  end
+end
+
 --- `diagram/openInTextEditor`: the user clicked an element in the diagram.
 ---@param now? boolean don't wait for a double-click
 function M.on_open_in_editor(message, now)
@@ -362,14 +380,16 @@ function M.on_open_in_editor(message, now)
   -- second click of a double-click (expand/collapse): after a mouse click,
   -- open a file that isn't loaded yet once a double-click is ruled out.
   local fname = vim.uri_to_fname(loc.uri)
+  M.cancel_pending_jump()
   if not now and vim.fn.bufloaded(fname) == 0 and view.clicked_recently() then
-    if state.pending_jump then
-      state.pending_jump:stop()
-    end
-    state.pending_jump = vim.defer_fn(function()
-      state.pending_jump = nil
-      M.on_open_in_editor(message, true)
-    end, vim.o.mousetime)
+    local timer = assert(vim.uv.new_timer())
+    state.pending_jump = timer
+    timer:start(vim.o.mousetime, 0, vim.schedule_wrap(function()
+      if state.pending_jump == timer then
+        M.cancel_pending_jump()
+        M.on_open_in_editor(message, true)
+      end
+    end))
     return
   end
   local from_view = view.is_current()
@@ -403,11 +423,12 @@ end
 --- Briefly highlight an LSP range (the definition of a clicked element).
 ---@param bufnr integer
 ---@param range { start: { line: integer, character: integer }, ["end"]: { line: integer, character: integer } }
-local flashes = 0
+local flashes = {} ---@type table<integer, integer> latest flash per buffer
 
 function M.flash(bufnr, range)
-  flashes = flashes + 1
-  local this = flashes
+  bufnr = bufnr == 0 and vim.api.nvim_get_current_buf() or bufnr
+  flashes[bufnr] = (flashes[bufnr] or 0) + 1
+  local this = flashes[bufnr]
   vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
   local s, e = range.start, range["end"] or range.start
   local last = vim.api.nvim_buf_line_count(bufnr) - 1
@@ -420,14 +441,15 @@ function M.flash(bufnr, range)
     end
   end
   vim.defer_fn(function()
-    if this == flashes and vim.api.nvim_buf_is_valid(bufnr) then -- not if a newer flash took over
+    if this == flashes[bufnr] and vim.api.nvim_buf_is_valid(bufnr) then -- not if a newer flash took over
       vim.api.nvim_buf_clear_namespace(bufnr, ns, 0, -1)
     end
   end, FLASH_MS)
 end
 
-function M.on_client_exit()
-  if state.server then
+---@param client_id integer
+function M.on_client_exit(client_id)
+  if state.server and (state.lsp_client_id == nil or state.lsp_client_id == client_id) then
     for _, v in pairs(state.viewers) do
       send_to_viewer(v, { kind = "lf/status", level = "error", message = "Language server stopped" })
     end
@@ -655,7 +677,11 @@ function M.open(mode)
       return select_target(uri_changed or not loaded)
     end
     select_target(true)
-    if vim.tbl_isempty(state.viewers) then
+    -- (the headless page of an in-Neovim diagram is not a browser tab)
+    local in_browser = vim.iter(vim.tbl_values(state.viewers)):any(function(v)
+      return not v.embedded
+    end)
+    if not in_browser then
       if config.diagram.no_browser then
         util.notify("Diagram viewer: " .. url)
       else
@@ -680,6 +706,7 @@ function M.open(mode)
 end
 
 function M.close()
+  M.cancel_pending_jump()
   require("lf.diagram.view").stop()
   if not state.server then
     return
@@ -724,7 +751,7 @@ function M.toggle()
   local view = require("lf.diagram.view")
   if view.is_visible() then
     view.hide()
-  elseif M.is_running() and (config.diagram.display or "browser") == "browser" and not view.is_running() then
+  elseif M.is_running() and (state.last_display or config.diagram.display or "browser") == "browser" and not view.is_running() then
     M.close()
   else
     M.open()

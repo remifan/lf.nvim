@@ -41,7 +41,7 @@ function M.available(cb)
       return cb(nil, "no language server jars published")
     end
     table.sort(jars, function(a, b)
-      return util.newest_jar({ a, b }) == a
+      return util.jar_older(b, a)
     end)
     cb(jars)
   end)

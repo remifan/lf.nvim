@@ -127,8 +127,10 @@ end
 --- Remove queries/parsers that older versions of lf.nvim copied into other
 --- runtime directories; they would shadow the queries shipped with the plugin.
 --- Older plugin versions copied their queries to <data>/site/queries/lf, where
---- they shadow the bundled ones. Remove that copy (and only that one; other
---- shadowing copies are reported by :checkhealth lf).
+--- they shadow the bundled ones. Remove that copy: the files named like the
+--- bundled queries, and the directory if nothing else is left in it (other
+--- files there are the user's; other shadowing copies are reported by
+--- :checkhealth lf).
 local function cleanup_legacy()
   local dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "queries", "lf")
   local real, plugin = vim.uv.fs_realpath(dir), vim.uv.fs_realpath(util.root())
@@ -136,9 +138,13 @@ local function cleanup_legacy()
     return
   end
   local head = (util.read_file(vim.fs.joinpath(dir, "highlights.scm")) or ""):sub(1, 80)
-  if head:find("Lingua Franca", 1, true) then
-    vim.fn.delete(dir, "rf")
+  if not head:find("Lingua Franca", 1, true) then
+    return
   end
+  for _, f in ipairs(vim.fn.glob(vim.fs.joinpath(util.root(), "queries", "lf", "*.scm"), false, true)) do
+    os.remove(vim.fs.joinpath(dir, vim.fs.basename(f)))
+  end
+  vim.uv.fs_rmdir(dir) -- only if empty
 end
 
 local function activate()
@@ -204,8 +210,8 @@ function M.install(opts)
     end
   end
 
-  local function commit(note, fallback)
-    local ok, err = os.rename(tmp, target)
+  local function commit(note, fallback, src)
+    local ok, err = util.replace(src or tmp, target)
     if not ok then
       return done(("could not write %s: %s"):format(target, err))
     end
@@ -225,10 +231,14 @@ function M.install(opts)
     if not derr and matches then
       return commit("pre-built")
     end
-    compile(tmp, function(cerr)
+    -- Compile next to the downloaded binary, which stays the fallback.
+    local built = tmp .. ".cc"
+    compile(built, function(cerr)
       if not cerr then
-        return commit("compiled")
+        os.remove(tmp)
+        return commit("compiled", nil, built)
       end
+      os.remove(built)
       if not derr then
         -- Pre-built binary from a different grammar revision: better than nothing.
         return commit("pre-built for another plugin version, " .. cerr, true)
@@ -303,6 +313,7 @@ end
 ---@param bufnr integer
 ---@return string?
 function M.injection_language(bufnr)
+  bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
   local override = vim.b[bufnr].lf_target_language
   local tick = vim.api.nvim_buf_get_changedtick(bufnr)
   local c = cache[bufnr]
@@ -312,7 +323,9 @@ function M.injection_language(bufnr)
   local syntax = require("lf.config").syntax
   local target = override or (syntax.auto_detect_target and M.declared_target(bufnr)) or syntax.target_language
   local lang = target and (M.target_parsers[target:lower()] or target:lower()) or false
-  cache[bufnr] = { tick = tick, lang = lang }
+  if not override then -- (the cache holds what the buffer itself declares)
+    cache[bufnr] = { tick = tick, lang = lang }
+  end
   return lang or nil
 end
 

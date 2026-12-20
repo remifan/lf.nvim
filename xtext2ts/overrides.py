@@ -344,8 +344,11 @@ REPLACE_RULES = {
 # Additional rules not in the Xtext grammar (added to output)
 EXTRA_RULES = {
     "double_quoted_string": '''($) => /"[^"\\\\]*(?:\\\\.[^"\\\\]*)*"/''',
-    "triple_double_quoted_string": '''($) => /"""[\\s\\S]*?"""/''',
-    "char_literal": '''($) => /'[^'\\\\](?:\\\\.[^'\\\\])*'/''',
+    # Up to the first """ (tree-sitter's lexer takes the longest match, so a
+    # lazy .*? would run on to the last """ of the file), as upstream.
+    "triple_double_quoted_string": '''($) => /"""(?:[^"]|"[^"]|""[^"])*"""/''',
+    # One character or one escape, as upstream: 'a', '\\n', '\\''
+    "char_literal": '''($) => /'(?:[^'\\\\\\t\\r\\n]|\\\\.)'/''',
     "import_path": """($) => seq('<', $.path, '>')""",
     "target_language": None,  # Emitted as an alias of identifier in target_declaration
     "timer_spec": """($) =>

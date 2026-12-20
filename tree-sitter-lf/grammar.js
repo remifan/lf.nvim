@@ -680,9 +680,9 @@ module.exports = grammar({
 
     double_quoted_string: ($) => /"[^"\\]*(?:\\.[^"\\]*)*"/,
 
-    triple_double_quoted_string: ($) => /"""[\s\S]*?"""/,
+    triple_double_quoted_string: ($) => /"""(?:[^"]|"[^"]|""[^"])*"""/,
 
-    char_literal: ($) => /'[^'\\](?:\\.[^'\\])*'/,
+    char_literal: ($) => /'(?:[^'\\\t\r\n]|\\.)'/,
 
     number: ($) => choice($.float, $.integer),
 

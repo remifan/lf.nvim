@@ -5,8 +5,17 @@ local util = require("lf.util")
 local M = {}
 
 --- Files whose content identifies a viewer build. CI computes the same hash:
----   (cd html && cat package.json src/index.html src/main.ts src/diagram-connection.ts | sha256sum)
-M.STAMP_FILES = { "package.json", "src/index.html", "src/main.ts", "src/diagram-connection.ts" }
+---   (cd html && cat package.json package-lock.json webpack.config.js tsconfig.json \
+---     src/index.html src/main.ts src/diagram-connection.ts | sha256sum)
+M.STAMP_FILES = {
+  "package.json",
+  "package-lock.json",
+  "webpack.config.js",
+  "tsconfig.json",
+  "src/index.html",
+  "src/main.ts",
+  "src/diagram-connection.ts",
+}
 
 local function html_dir()
   return vim.fs.joinpath(util.root(), "html")
@@ -95,7 +104,11 @@ function M.download(cb)
         return cb("could not extract the diagram viewer archive")
       end
       vim.fn.delete(dir, "rf")
-      os.rename(staging, dir)
+      local ok, rerr = util.replace(staging, dir)
+      if not ok then
+        vim.fn.delete(staging, "rf")
+        return cb(("could not install the diagram viewer in %s: %s"):format(dir, rerr))
+      end
       cb(nil, stamp_of(dir) == M.expected_stamp())
     end)
   end)

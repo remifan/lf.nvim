@@ -15,7 +15,9 @@ function M.find_jar()
     if not pattern or pattern == "" then
       return nil
     end
-    local matches = vim.fn.glob(vim.fn.expand(pattern), false, true)
+    -- glob() expands ~ and $VARS itself; expand() first would join several
+    -- matches into one newline-separated name.
+    local matches = vim.fn.glob(pattern, false, true)
     return util.newest_jar(matches)
   end
   local candidates = {
@@ -130,7 +132,10 @@ function M.start(bufnr)
     handlers = handlers,
     on_attach = config.lsp.on_attach,
     on_exit = vim.schedule_wrap(function(code, _, client_id)
-      require("lf.diagram").on_client_exit(client_id)
+      require("lf.build").on_client_exit(client_id)
+      if package.loaded["lf.diagram"] then
+        require("lf.diagram").on_client_exit(client_id)
+      end
       if code ~= 0 and code ~= 143 then
         util.warn(("Lingua Franca language server exited with code %d (see :LspLog)."):format(code))
       end

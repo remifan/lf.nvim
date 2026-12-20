@@ -1,0 +1,5 @@
+# Keep LF line endings everywhere: the plugin hashes sources to match
+# pre-built artifacts, which CI builds from LF checkouts.
+* text=auto eol=lf
+*.gif binary
+*.png binary

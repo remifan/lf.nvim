@@ -47,6 +47,8 @@ test("config migrates legacy options", function()
   eq(config.lsp.enabled, false, "lsp.enabled")
   eq(config.build.progress, false, "build.progress")
   eq(config.options.ui, nil, "ui")
+  config.setup({ ui = { progress_style = "notify" } })
+  eq(config.build.progress, "notify", "ui.progress_style without a build table")
   config.setup({})
 end)
 
@@ -79,11 +81,38 @@ test("AST pretty printer", function()
   eq(#out, 5)
 end)
 
+test("lsp.jar_path: a pattern matching several jars picks the newest", function()
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  for _, v in ipairs({ "0.12.1", "0.13.0", "0.9.0" }) do
+    vim.fn.writefile({}, dir .. "/lsp-" .. v .. "-all.jar")
+  end
+  local config = require("lf.config")
+  local saved = config.lsp.jar_path
+  config.lsp.jar_path = dir .. "/lsp-*-all.jar"
+  local jar, source = require("lf.lsp").find_jar()
+  config.lsp.jar_path = saved
+  vim.fn.delete(dir, "rf")
+  eq(jar and vim.fs.basename(jar), "lsp-0.13.0-all.jar")
+  eq(source, "lsp.jar_path")
+end)
+
 test("util helpers", function()
   local util = require("lf.util")
   eq(util.relative("/p/src", "/p/src/lib/A.lf"), "lib/A.lf")
   eq(util.relative("/p/src/sub", "/p/src/lib/A.lf"), "../lib/A.lf")
   eq(vim.fs.basename(util.newest_jar({ "/x/lsp-0.13.0-all.jar", "/x/lsp-0.9.0-all.jar", "/x/lsp-0.12.1-all.jar" })), "lsp-0.13.0-all.jar")
+  -- :LFLspInstall! lists versions newest first, with many and equal names
+  local jars = {}
+  for _, v in ipairs({ "0.9.0", "0.10.0", "0.11.0", "0.12.0", "0.12.1", "0.13.0", "0.14.0", "0.13.0", "custom" }) do
+    jars[#jars + 1] = "lsp-" .. v .. "-all.jar"
+  end
+  table.sort(jars, function(a, b)
+    return util.jar_older(b, a)
+  end)
+  eq(table.concat(jars, " "), table.concat({ "lsp-0.14.0-all.jar", "lsp-0.13.0-all.jar", "lsp-0.13.0-all.jar",
+    "lsp-0.12.1-all.jar", "lsp-0.12.0-all.jar", "lsp-0.11.0-all.jar", "lsp-0.10.0-all.jar", "lsp-0.9.0-all.jar",
+    "lsp-custom-all.jar" }, " "))
   local bufnr = vim.fn.bufadd(fixtures .. "/lib/Lib.lf")
   eq(util.project_root(bufnr), vim.fs.dirname(fixtures), "root is the parent of src/")
 end)
@@ -231,6 +260,8 @@ test("parser compiles from the bundled sources; legacy queries are removed", fun
   local legacy = vim.fn.stdpath("data") .. "/site/queries/lf"
   vim.fn.mkdir(legacy, "p")
   vim.fn.writefile({ "; Lingua Franca highlights (old copy)" }, legacy .. "/highlights.scm")
+  vim.fn.writefile({ "; Lingua Franca injections (old copy)" }, legacy .. "/injections.scm")
+  vim.fn.writefile({ "; my own query" }, legacy .. "/mine.scm")
   local done
   ts.install({ compile = true, force = true, on_done = function(ok)
     done = ok
@@ -241,8 +272,36 @@ test("parser compiles from the bundled sources; legacy queries are removed", fun
   eq(done, true, "install succeeded: " .. table.concat(messages, "\n"))
   eq(ts.is_current(), true)
   assert(vim.treesitter.language.add("lf", { path = ts.parser_path() }))
-  eq(vim.fn.isdirectory(legacy), 0, "legacy copy removed")
+  eq(vim.fn.filereadable(legacy .. "/highlights.scm") + vim.fn.filereadable(legacy .. "/injections.scm"), 0, "legacy copy removed")
+  eq(vim.fn.filereadable(legacy .. "/mine.scm"), 1, "a file of the user's is kept")
+  vim.fn.delete(legacy, "rf")
   eq(vim.fn.filereadable(root .. "/queries/lf/highlights.scm"), 1, "bundled queries kept")
+end)
+
+test("grammar: code blocks, strings and char literals end where upstream's do", function()
+  local function parse(src)
+    return vim.treesitter.get_string_parser(src, "lf"):parse()[1]:root()
+  end
+  local states = vim.treesitter.query.parse("lf", "(state_var) @s")
+  local function count(src)
+    local root, n = parse(src), 0
+    assert(not root:has_error(), "parses: " .. src)
+    for _ in states:iter_captures(root, src) do
+      n = n + 1
+    end
+    return n
+  end
+  -- a body ends at the first =}, whatever comes before it
+  for _, body in ipairs({ "x++", "int*", "a /* note */", "x /= 2; ", "a =", "" }) do
+    count(("target C\nmain reactor { reaction(startup) {=%s=} }"):format(body))
+  end
+  eq(count("target Cpp\nmain reactor { state v: {= std::vector<std::vector<int>>=} }"), 1)
+  -- a """ string ends at the first """
+  eq(count('target Python\nmain reactor { state a = """one"""\n state b = 1\n state c = """two""" }'), 3)
+  -- char literals: one character or one escape
+  for _, c in ipairs({ "'a'", "'\\n'", "'\\''" }) do
+    eq(count(("target C\nmain reactor { state c: char = %s }"):format(c)), 1, c)
+  end
 end)
 
 test("all queries are valid for the grammar", function()
@@ -286,12 +345,47 @@ test(".ulf without target parses; no injection", function()
   eq(ts.injection_language(0), nil)
   vim.b.lf_target_language = "Python"
   eq(ts.injection_language(0), "python", "buffer override")
+  vim.b.lf_target_language = nil
+  eq(ts.injection_language(0), nil, "removing the override takes effect without an edit")
 end)
 
 test("target detection follows the target declaration", function()
   open(fixtures .. "/Py.lf")
   eq(ts.declared_target(0), "Python")
   eq(ts.injection_language(0), "python")
+end)
+
+test("build: a server that stops mid-build doesn't block the next build", function()
+  local b, lsp = require("lf.build"), require("lf.lsp")
+  local saved = lsp.require_client
+  local replies = {}
+  local fake = { id = 4242, accept = true }
+  function fake:request(_, _, cb)
+    replies[#replies + 1] = cb
+    return self.accept
+  end
+  lsp.require_client = function()
+    return fake
+  end
+  local ok, err = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    b.build()
+    eq(b.active and b.active.client_id, 4242, "building")
+    b.on_client_exit(4242) -- the server dies; its reply never comes
+    eq(b.active, nil, "the build is over")
+    b.build()
+    eq(#replies, 2, "a new build starts")
+    replies[1](nil, "late") -- a reply for the first build doesn't end the second
+    eq(b.active and b.active.client_id, 4242)
+    replies[2](nil, "done")
+    eq(b.active, nil)
+    fake.accept = false -- the client refuses the request (server stopping)
+    b.build()
+    eq(b.active, nil, "a refused request doesn't leave a build behind")
+  end)
+  lsp.require_client = saved
+  b.active = nil
+  assert(ok, err)
 end)
 
 test("library files are discovered", function()
@@ -306,6 +400,9 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   assert(messages[#messages]:find("on$"), messages[#messages])
   vim.cmd("LFDiagramSync")
   assert(messages[#messages]:find("off$"), messages[#messages])
+  vim.cmd("LFDiagramSync")
+  assert(messages[#messages]:find("on$"), "a bare :LFDiagramSync toggles: " .. messages[#messages])
+  vim.cmd("LFDiagramSync off")
   open(fixtures .. "/Hello.lf")
   -- Line 15 is `reactor Sink {`; flash the word as an LSP (UTF-16) range.
   local line = vim.api.nvim_buf_get_lines(0, 14, 15, false)[1]
@@ -316,8 +413,14 @@ test("diagram: sync toggle and jump flash work without a viewer", function()
   local marks = vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, { details = true })
   eq(#marks, 1)
   eq({ marks[1][3], marks[1][4].end_col }, { s - 1, s + 3 })
+  -- a flash in another buffer right after doesn't keep this one lit
+  local other = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_lines(other, 0, -1, false, { "reactor Other {}" })
+  D.flash(other, { start = { line = 0, character = 0 }, ["end"] = { line = 0, character = 7 } })
   vim.wait(1800)
   eq(#vim.api.nvim_buf_get_extmarks(0, ns, 0, -1, {}), 0, "flash cleared")
+  eq(#vim.api.nvim_buf_get_extmarks(other, ns, 0, -1, {}), 0, "the other flash cleared")
+  vim.api.nvim_buf_delete(other, { force = true })
   vim.cmd("colorscheme default") -- clears all highlight groups
   eq(vim.api.nvim_get_hl(0, { name = "LfDiagramJump" }).link, "Visual", "flash highlight survives :colorscheme")
 end)
@@ -523,6 +626,15 @@ test("diagram: a click that opens another file keeps the diagram (double-click e
     vim.cmd("buffer " .. vim.fn.fnameescape(hello))
     vim.cmd("buffer " .. vim.fn.fnameescape(py))
     eq(shown(), before, "entering the opened file again keeps it too")
+
+    -- a newer jump drops one still waiting out a double-click
+    vim.cmd("buffer " .. vim.fn.fnameescape(hello))
+    jump(lib, true)
+    jump(py, true)
+    eq(vim.api.nvim_buf_get_name(0), py, "the newer jump (to a loaded file) is done at once")
+    vim.wait(300)
+    eq(vim.fn.bufloaded(lib), 0, "the waiting jump was dropped")
+    eq(vim.api.nvim_buf_get_name(0), py)
 
     -- loaded files (and keyboard clicks) open at once
     vim.cmd("buffer " .. vim.fn.fnameescape(hello))

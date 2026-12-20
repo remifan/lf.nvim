@@ -112,7 +112,12 @@ function M.register()
     if arg ~= "" and arg ~= "on" and arg ~= "off" then
       return require("lf.util").error("Usage: :LFDiagramSync [on|off]")
     end
-    require("lf.diagram").set_sync(arg == "" and nil or arg == "on")
+    -- (not `arg == "" and nil or ...`: that never toggles)
+    local on ---@type boolean?
+    if arg ~= "" then
+      on = arg == "on"
+    end
+    require("lf.diagram").set_sync(on)
   end, {
     nargs = "?",
     complete = function()
@@ -130,8 +135,8 @@ function M.register()
     D().export(o.args)
   end, { nargs = "?", complete = "file", desc = "Export an SVG diagram with lfd" })
   cmd("LFExportDiagram", function(o)
-    D().export(o.fargs[1])
-  end, { nargs = "*", complete = "file", desc = "Export an SVG diagram with lfd (alias)" })
+    D().export(o.args)
+  end, { nargs = "?", complete = "file", desc = "Export an SVG diagram with lfd (alias)" })
 
   -- Installation
   cmd("LFTSInstall", function(o)

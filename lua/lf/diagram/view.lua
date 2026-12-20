@@ -491,6 +491,9 @@ local function pan(fx, fy)
     function(zoom)
       zoom = (type(zoom) == "number" and zoom > 0) and zoom or 1
       local g = state.grid
+      if not g then -- stopped meanwhile
+        return
+      end
       local row, col = math.floor(g.rows / 2), math.floor(g.cols / 2)
       wheel(row, col, fy * g.height / 4 / zoom, fx * g.width / 4 / zoom, true)
     end
@@ -806,10 +809,19 @@ local function open_window(mode)
 end
 
 local function start_chrome(url, cb)
-  local chrome, err = require("lf.diagram.chrome").launch({
-    on_event = on_event,
+  -- A browser that was replaced (or stopped) may still be exiting or
+  -- answering: only the current one changes the state.
+  local chrome, err
+  chrome, err = require("lf.diagram.chrome").launch({
+    on_event = function(method, params)
+      if state.chrome == chrome then
+        on_event(method, params)
+      end
+    end,
     on_exit = function()
-      state.chrome, state.ready = nil, false
+      if state.chrome == chrome then
+        state.chrome, state.ready = nil, false
+      end
     end,
   })
   if not chrome then
@@ -817,15 +829,23 @@ local function start_chrome(url, cb)
   end
   state.chrome, state.url, state.ready = chrome, url, false
   chrome:send("Browser.getVersion", nil, function(_, ver)
+    if state.chrome ~= chrome or not state.grid then
+      return cb()
+    end
     chrome:open(url, {
       size = { width = state.grid.width, height = state.grid.height },
       inject = inject(),
       user_agent = (ver and ver.userAgent or "Mozilla/5.0") .. " " .. M.UA_TAG,
     }, function(open_err)
+      if state.chrome ~= chrome then
+        return cb()
+      end
       if open_err then
         return cb(open_err)
       end
-      chrome:send("Page.startScreencast", { format = "png" })
+      if valid_win() then -- (not if hidden meanwhile)
+        chrome:send("Page.startScreencast", { format = "png" })
+      end
       cb()
     end)
   end, true)
@@ -888,6 +908,9 @@ function M.hide()
     state.closing = false
   end
   state.win = nil
+  if state.timer then
+    state.timer:stop()
+  end
   if state.settle then
     state.settle:stop()
   end

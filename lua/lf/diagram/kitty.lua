@@ -172,7 +172,10 @@ function M.tmux_discarded(cb)
     local ok = pcall(vim.system, cmd, { text = true }, function(r)
       cb(parse(r))
     end)
-    return ok and nil or cb(nil)
+    if not ok then -- (not `ok and nil or cb(nil)`: that calls cb every time)
+      cb(nil)
+    end
+    return
   end
   local ok, r = pcall(function()
     return vim.system(cmd, { text = true }):wait(1000)

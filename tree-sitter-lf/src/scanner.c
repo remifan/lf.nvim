@@ -31,9 +31,11 @@ static void skip(TSLexer *lexer) { lexer->advance(lexer, true); }
 /**
  * Scan for code body content between {= and =}
  *
- * This scanner is called after {= has been matched.
- * It consumes everything until it finds =} (accounting for potential
- * operator combinations like +=} or -=} which are valid in target languages).
+ * This scanner is called after {= has been matched. Like the upstream Xtext
+ * lexer, it takes everything up to the first =}, so a body may end in any
+ * character ({= x++=}, {= int*=}, a comment just before =}). An empty body is left
+ * to the grammar (the body is optional); an unterminated one runs to the end
+ * of the input.
  */
 bool tree_sitter_lf_external_scanner_scan(void *payload, TSLexer *lexer,
                                            const bool *valid_symbols) {
@@ -41,89 +43,28 @@ bool tree_sitter_lf_external_scanner_scan(void *payload, TSLexer *lexer,
     return false;
   }
 
-  // Track if we've consumed any characters
   bool has_content = false;
+  lexer->result_symbol = CODE_BODY;
 
   while (true) {
-    // Check for end of input
     if (lexer->eof(lexer)) {
-      // Unterminated code block - return what we have
-      if (has_content) {
-        lexer->result_symbol = CODE_BODY;
-        return true;
-      }
-      return false;
+      // Unterminated code block (e.g. while typing): the body is everything.
+      lexer->mark_end(lexer);
+      return has_content;
     }
 
-    // Look for =} which ends the code block
-    // Also handle operator= patterns like +=}, -=}, *=}, /=}, %=}, &=}, ^=}, |=}, <<=}, >>=}
     if (lexer->lookahead == '=') {
+      // The body ends before this = if a } follows.
       lexer->mark_end(lexer);
       advance(lexer);
-
       if (lexer->lookahead == '}') {
-        // Found =} - this ends the code block
-        // Don't consume the =} - let the grammar handle it
-        lexer->result_symbol = CODE_BODY;
-        return true;
+        return has_content;
       }
-
-      // The = was part of the code content
       has_content = true;
       continue;
     }
 
-    // Also check for compound operators ending with =}
-    // These are: +=} -=} *=} /=} %=} &=} ^=} |=} <<=} >>=}
-    if (lexer->lookahead == '+' || lexer->lookahead == '-' ||
-        lexer->lookahead == '*' || lexer->lookahead == '/' ||
-        lexer->lookahead == '%' || lexer->lookahead == '&' ||
-        lexer->lookahead == '^' || lexer->lookahead == '|') {
-      lexer->mark_end(lexer);
-      int32_t op = lexer->lookahead;
-      advance(lexer);
-
-      if (lexer->lookahead == '=') {
-        advance(lexer);
-        if (lexer->lookahead == '}') {
-          // Found <op>=} - this ends the code block with an operator assignment
-          // Don't consume the <op>=} - let the grammar handle it
-          // Actually, we need to back up to just before the operator
-          lexer->result_symbol = CODE_BODY;
-          return true;
-        }
-      }
-
-      // Not a terminator, continue consuming
-      has_content = true;
-      continue;
-    }
-
-    // Handle << and >> compound operators (for <<=} and >>=})
-    if (lexer->lookahead == '<' || lexer->lookahead == '>') {
-      lexer->mark_end(lexer);
-      int32_t bracket = lexer->lookahead;
-      advance(lexer);
-
-      if (lexer->lookahead == bracket) {
-        advance(lexer);
-        if (lexer->lookahead == '=') {
-          advance(lexer);
-          if (lexer->lookahead == '}') {
-            // Found <<=} or >>=}
-            lexer->result_symbol = CODE_BODY;
-            return true;
-          }
-        }
-      }
-
-      // Not a terminator, continue consuming
-      has_content = true;
-      continue;
-    }
-
-    // Consume any other character as part of the code body
-    has_content = true;
     advance(lexer);
+    has_content = true;
   }
 }

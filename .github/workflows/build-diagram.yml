@@ -29,7 +29,8 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build
           # Must match STAMP_FILES in lua/lf/diagram/assets.lua
-          cat package.json src/index.html src/main.ts src/diagram-connection.ts | sha256sum | cut -d' ' -f1 > dist/.stamp
+          cat package.json package-lock.json webpack.config.js tsconfig.json \
+            src/index.html src/main.ts src/diagram-connection.ts | sha256sum | cut -d' ' -f1 > dist/.stamp
 
       - name: Package
         run: tar -czf diagram-viewer.tar.gz -C html/dist .

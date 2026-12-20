@@ -48,6 +48,15 @@ function M.run(cmd, opts, on_exit)
   end
 end
 
+--- Move `src` to `dest`, replacing `dest` (os.rename can't on Windows).
+---@param src string
+---@param dest string
+---@return boolean ok, string? err
+function M.replace(src, dest)
+  local ok, err = vim.uv.fs_rename(src, dest)
+  return ok == true, err
+end
+
 --- Download `url` to `dest` atomically (via a temporary file).
 ---@param url string
 ---@param dest string
@@ -57,12 +66,16 @@ function M.download(url, dest, cb)
     return cb("curl is not installed")
   end
   local tmp = dest .. ".part"
+  vim.fn.mkdir(vim.fs.dirname(dest), "p")
   M.run({ "curl", "-fsSL", "--retry", "2", "-o", tmp, url }, {}, function(res)
     if res.code ~= 0 then
       os.remove(tmp)
       return cb(("download of %s failed: %s"):format(url, vim.trim(res.stderr or "")))
     end
-    local ok, err = os.rename(tmp, dest)
+    local ok, err = M.replace(tmp, dest)
+    if not ok then
+      os.remove(tmp)
+    end
     cb(not ok and err or nil)
   end)
 end
@@ -106,7 +119,8 @@ function M.hash_files(paths)
   for _, p in ipairs(paths) do
     parts[#parts + 1] = M.read_file(p) or ""
   end
-  return vim.fn.sha256(table.concat(parts))
+  -- CI hashes LF line endings; a Windows checkout may have CRLF.
+  return vim.fn.sha256((table.concat(parts):gsub("\r\n", "\n")))
 end
 
 --- Extract the version of an LSP jar file name, e.g. lsp-0.13.0-all.jar -> 0.13.0
@@ -117,18 +131,33 @@ function M.jar_version(path)
   return v and vim.version.parse(v, { strict = false }) or nil
 end
 
---- Pick the newest jar out of a list of paths.
+--- Order jars oldest first: jars without a version before versioned ones,
+--- versions by semver, ties by name. A strict order, as table.sort needs.
+---@param a string
+---@param b string
+---@return boolean
+function M.jar_older(a, b)
+  local va, vb = M.jar_version(a), M.jar_version(b)
+  if va and vb and va ~= vb then
+    return va < vb
+  end
+  if (va == nil) ~= (vb == nil) then
+    return va == nil
+  end
+  return a < b
+end
+
+--- Pick the newest jar out of a list of paths (the list is left as it is).
 ---@param jars string[]
 ---@return string?
 function M.newest_jar(jars)
-  table.sort(jars, function(a, b)
-    local va, vb = M.jar_version(a), M.jar_version(b)
-    if va and vb then
-      return va < vb
+  local best
+  for _, j in ipairs(jars) do
+    if not best or M.jar_older(best, j) then
+      best = j
     end
-    return a < b
-  end)
-  return jars[#jars]
+  end
+  return best
 end
 
 --- Project root of an LF file: the directory holding Lingo.toml, or the parent

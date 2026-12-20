@@ -126,6 +126,38 @@ local function finish()
   end
 end
 
+--- Send a build request; `on_result` runs only for the build still tracked
+--- (a server that exits drops its pending replies: on_client_exit ends it).
+---@param client vim.lsp.Client
+---@param method string
+---@param params table
+---@param active table
+---@param on_result fun(err?: table, result: any)
+local function request(client, method, params, active, on_result)
+  M.active = active
+  local ok = client:request(method, params, function(err, result)
+    if M.active ~= active then
+      return
+    end
+    finish()
+    on_result(err, result)
+  end)
+  if not ok then
+    finish()
+    util.error("The Lingua Franca language server is not running; the build was not started.")
+  end
+end
+
+--- The language server exited: a build it was running is over.
+---@param client_id integer
+function M.on_client_exit(client_id)
+  if M.active and M.active.client_id == client_id then
+    local file = M.active.file
+    finish()
+    util.warn(("The language server stopped; the build of %s was interrupted."):format(file))
+  end
+end
+
 ---@param args? string[]  target property overrides, e.g. { "build-type=Release" }
 function M.build(args)
   local client, params = prepare(args)
@@ -133,9 +165,7 @@ function M.build(args)
     return
   end
   local file = vim.fs.basename(vim.uri_to_fname(params.uri))
-  M.active = { client_id = client.id, kind = "build", file = file }
-  client:request("generator/build", params, function(err, result)
-    finish()
+  request(client, "generator/build", params, { client_id = client.id, kind = "build", file = file }, function(err, result)
     if err then
       return util.error("Build failed: " .. err.message)
     end
@@ -172,9 +202,7 @@ function M.run(args)
     return
   end
   local file = vim.fs.basename(vim.uri_to_fname(params.uri))
-  M.active = { client_id = client.id, kind = "run", file = file }
-  client:request("generator/buildAndRun", params, function(err, result)
-    finish()
+  request(client, "generator/buildAndRun", params, { client_id = client.id, kind = "run", file = file }, function(err, result)
     if err then
       return util.error("Build failed: " .. err.message)
     end
@@ -205,7 +233,11 @@ function M.cancel()
     return util.notify("No build in progress.")
   end
   local client = vim.lsp.get_client_by_id(active.client_id)
-  if client and active.token ~= nil then
+  if not client or client:is_stopped() then
+    finish()
+    return util.notify(("The language server has stopped; the build of %s is no longer running."):format(active.file))
+  end
+  if active.token ~= nil then
     client:notify("window/workDoneProgress/cancel", { token = active.token })
     util.notify(("Cancelling build of %s..."):format(active.file))
   else

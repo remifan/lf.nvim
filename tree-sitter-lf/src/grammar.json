@@ -3786,11 +3786,11 @@
     },
     "triple_double_quoted_string": {
       "type": "PATTERN",
-      "value": "\"\"\"[\\s\\S]*?\"\"\""
+      "value": "\"\"\"(?:[^\"]|\"[^\"]|\"\"[^\"])*\"\"\""
     },
     "char_literal": {
       "type": "PATTERN",
-      "value": "'[^'\\\\](?:\\\\.[^'\\\\])*'"
+      "value": "'(?:[^'\\\\\\t\\r\\n]|\\\\.)'"
     },
     "number": {
       "type": "CHOICE",
