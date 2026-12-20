@@ -854,6 +854,26 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end, 50)
   eq({ events[1].type, events[1].dy < 0 }, { "wheel", true }, "+ zooms in (wheel up)")
 
+  -- A load that fails (Chrome's error page) is retried with the viewer's URL
+  local chrome, page_url = view._chrome()
+  local function href()
+    local v
+    chrome:send("Runtime.evaluate", { expression = "location.href", returnByValue = true }, function(_, r)
+      v = r and r.result and r.result.value or false
+    end)
+    vim.wait(3000, function()
+      return v ~= nil
+    end, 20)
+    return v
+  end
+  chrome:send("Page.navigate", { url = "http://127.0.0.1:1/" }) -- nothing listens there
+  assert(vim.wait(5000, function()
+    return tostring(href()):find("^chrome%-error:") ~= nil
+  end, 100), "the error page is shown")
+  assert(vim.wait(10000, function()
+    return href() == page_url
+  end, 200), "and the viewer is loaded again")
+
   -- In the split, l moves the cursor (in the float it docks)
   local was = vim.api.nvim_get_current_win()
   vim.api.nvim_set_current_win(view.window())
@@ -902,6 +922,20 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   assert(row100() > ftop + 1, "line 100 starts under the float")
   view.reveal(code_win)
   eq(row100(), ftop, "line 100 just above the float")
+  -- docked at the top, with a status line of its own: just below it
+  vim.api.nvim_set_current_win(fwin)
+  vim.api.nvim_feedkeys("k", "x", false)
+  vim.wo[fwin].statusline = "diagram"
+  local status = vim.fn.getwininfo(fwin)[1].status_height or 0
+  local below = vim.api.nvim_win_get_position(fwin)[1] + vim.api.nvim_win_get_config(fwin).height + 2 + status + 1
+  vim.api.nvim_win_set_cursor(code_win, { 100, 20 })
+  vim.api.nvim_win_call(code_win, function()
+    vim.cmd("normal! zt")
+  end)
+  view.reveal(code_win)
+  eq(row100(), below, "line 100 just below the top float, its status line counted")
+  vim.wo[fwin].statusline = ""
+  vim.api.nvim_feedkeys("m", "x", false)
   vim.api.nvim_win_set_buf(code_win, code_buf)
   vim.api.nvim_buf_delete(scratch, { force = true })
 

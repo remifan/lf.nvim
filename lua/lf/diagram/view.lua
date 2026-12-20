@@ -32,6 +32,10 @@ local DISCARD_CHECK_MAX_MS = 5000
 local REVEAL_COLS = 20
 -- After a resize: when to grab the page at its new size.
 local RESIZE_SNAPSHOT_MS = 150
+-- A load that fails shows Chrome's error page instead of the viewer; it is
+-- loaded again this many times, waiting a little longer each time.
+local LOAD_RETRIES = 5
+local LOAD_RETRY_MS = 500
 local DEFAULT_CELL = { 8, 16 }
 
 -- Runs in the page before its own scripts: settings for the viewer (read by
@@ -65,6 +69,7 @@ local KEYS = {
 local state = {
   chrome = nil, ---@type lf.Chrome?
   ready = false, -- page loaded
+  load_retries = 0, -- loads that ended on Chrome's error page, in a row
   url = nil, ---@type string?
   buf = nil, ---@type integer?
   win = nil, ---@type integer?
@@ -243,8 +248,33 @@ local function on_event(method, params)
       schedule_draw()
     end
   elseif method == "Page.loadEventFired" then
-    state.ready = true
-    snapshot()
+    -- Chrome aborts a load when network interfaces come and go (containers,
+    -- VPNs: ERR_NETWORK_CHANGED), even from 127.0.0.1, and shows its error
+    -- page: load the viewer again.
+    local chrome = state.chrome
+    if not chrome then
+      return
+    end
+    chrome:send("Runtime.evaluate", { expression = "location.protocol", returnByValue = true }, function(_, res)
+      if chrome ~= state.chrome then
+        return
+      end
+      if res and res.result and res.result.value == "chrome-error:" then
+        state.ready = false
+        state.load_retries = (state.load_retries or 0) + 1
+        if state.load_retries <= LOAD_RETRIES and state.url then
+          vim.defer_fn(function()
+            if chrome == state.chrome then
+              chrome:send("Page.navigate", { url = state.url })
+            end
+          end, LOAD_RETRY_MS * state.load_retries)
+        end
+        return
+      end
+      state.load_retries = 0
+      state.ready = true
+      snapshot()
+    end)
   end
 end
 
@@ -906,6 +936,10 @@ end
 
 --- After jumping to code from the view: close the float (unless configured
 --- otherwise), else return to the view to keep exploring.
+M._chrome = function()
+  return state.chrome, state.url
+end
+
 M._float_config = function()
   return float_config()
 end
@@ -922,7 +956,10 @@ function M.reveal(win)
   local fpos = vim.api.nvim_win_get_position(state.win)
   local fcfg = vim.api.nvim_win_get_config(state.win)
   local bd = (fcfg.border and fcfg.border ~= "none") and 2 or 0
-  local top, bottom = fpos[1] + 1, fpos[1] + fcfg.height + bd
+  -- a float can have a window bar and (Neovim 0.12+) a status line of its own
+  local info = vim.fn.getwininfo(state.win)[1] or {}
+  local bars = (info.winbar or 0) + (info.status_height or 0)
+  local top, bottom = fpos[1] + 1, fpos[1] + fcfg.height + bars + bd
   local left, right = fpos[2] + 1, fpos[2] + fcfg.width + bd
   local lnum = vim.api.nvim_win_get_cursor(win)[1]
   local wpos = vim.api.nvim_win_get_position(win)
