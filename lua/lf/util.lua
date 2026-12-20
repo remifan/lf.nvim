@@ -57,6 +57,40 @@ function M.replace(src, dest)
   return ok == true, err
 end
 
+--- SHA-256 of a file as lowercase hex, or nil. Neovim 0.11's sha256() can't
+--- take binary data (a string with NULs becomes a Blob): then an external
+--- tool hashes it.
+---@param path string
+---@param cb fun(hex?: string)
+function M.sha256_file(path, cb)
+  local data = M.read_file(path)
+  if not data then
+    return cb(nil)
+  end
+  local ok, sum = pcall(vim.fn.sha256, data)
+  if ok and type(sum) == "string" and #sum == 64 then
+    return cb(sum)
+  end
+  local cmd
+  if vim.fn.executable("sha256sum") == 1 then
+    cmd = { "sha256sum", path }
+  elseif vim.fn.executable("shasum") == 1 then
+    cmd = { "shasum", "-a", "256", path }
+  elseif vim.fn.executable("certutil") == 1 then
+    cmd = { "certutil", "-hashfile", path, "SHA256" }
+  else
+    return cb(nil)
+  end
+  M.run(cmd, { text = true }, function(res)
+    for hex in (res.code == 0 and res.stdout or ""):gmatch("%x+") do
+      if #hex == 64 then
+        return cb(hex:lower())
+      end
+    end
+    cb(nil)
+  end)
+end
+
 --- Download `url` to `dest` atomically (via a temporary file), checked
 --- against the SHA-256 published next to it (`<url>.sha256`, by CI).
 ---@param url string
@@ -78,16 +112,20 @@ function M.download(url, dest, cb)
         os.remove(tmp)
         return cb(("download of %s failed: %s"):format(url, vim.trim(res.stderr or "")))
       end
-      local data = M.read_file(tmp)
-      if not data or vim.fn.sha256(data) ~= want:lower() then
-        os.remove(tmp)
-        return cb(("%s does not match its published checksum (the release may be updating: try again in a few minutes)"):format(url))
-      end
-      local ok, err = M.replace(tmp, dest)
-      if not ok then
-        os.remove(tmp)
-      end
-      cb(not ok and err or nil)
+      M.sha256_file(tmp, function(got)
+        if got ~= want:lower() then
+          os.remove(tmp)
+          return cb(
+            got and ("%s does not match its published checksum (the release may be updating: try again in a few minutes)"):format(url)
+              or ("cannot compute the checksum of %s (no sha256sum, shasum or certutil)"):format(url)
+          )
+        end
+        local ok, err = M.replace(tmp, dest)
+        if not ok then
+          os.remove(tmp)
+        end
+        cb(not ok and err or nil)
+      end)
     end)
   end)
 end

@@ -123,7 +123,33 @@ test("downloads are checked against their published checksum", function()
     end)
     return done, util.read_file(dest)
   end
-  local err, got = get(vim.fn.sha256(data))
+  -- (the test's own hash: by the tool, as on Neovim 0.11)
+  local want
+  util.sha256_file(dir .. "/a.bin", function(h)
+    want = h
+  end)
+  vim.wait(5000, function()
+    return want ~= nil
+  end)
+  -- the same with Neovim's sha256() unable to take binary data
+  local sha256 = vim.fn.sha256
+  vim.fn.sha256 = function(s)
+    assert(not s:find("\0", 1, true), "E976: Using a Blob as a String")
+    return sha256(s)
+  end
+  local by_tool
+  local ok_tool, tool_err = pcall(function()
+    util.sha256_file(dir .. "/a.bin", function(h)
+      by_tool = h or false
+    end)
+    vim.wait(5000, function()
+      return by_tool ~= nil
+    end)
+  end)
+  vim.fn.sha256 = sha256
+  assert(ok_tool, tool_err)
+  eq(by_tool, want, "an external tool hashes binary data")
+  local err, got = get(want)
   eq(err, false, "verified download")
   eq(got, data)
   err, got = get(vim.fn.sha256("something else"))
