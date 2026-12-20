@@ -32,6 +32,7 @@ local state = {
   server = nil, ---@type lf.ws.Server?
   viewers = {}, ---@type table<integer, lf.diagram.Viewer>  by connection id
   uri = nil, ---@type string?  document followed by the diagrams
+  token = nil, ---@type string?  secret path prefix of the viewer URL
   lsp_client_id = nil, ---@type integer?  server the diagrams were last set up with
   jumped_to = nil, ---@type { buf: integer, row: integer, col: integer }?  last openInTextEditor target
   jumping = false, -- inside a jump from the diagram
@@ -87,8 +88,42 @@ function M.url()
   local host = config.diagram.host
   if host == "0.0.0.0" or host == "127.0.0.1" or host == "::" or host == "::1" then
     host = "localhost"
+  elseif host:find(":", 1, true) then
+    host = "[" .. host .. "]" -- IPv6 literal
   end
-  return ("http://%s:%d/"):format(host, state.server.port)
+  return ("http://%s:%d/%s/"):format(host, state.server.port, state.token)
+end
+
+local TOKEN_LEN = 32
+
+--- Secret path prefix of the viewer's URL: anyone else on this machine can
+--- reach the port, but not guess the path (the page can send the language
+--- server requests). Kept in stdpath("state"), readable by the user only, so
+--- an open browser tab reconnects after Neovim restarts.
+---@return string?
+function M.token()
+  local path = vim.fs.joinpath(vim.fn.stdpath("state"), "lf-diagram-token")
+  local stat = vim.uv.fs_stat(path)
+  local private = stat and (vim.fn.has("win32") == 1 or stat.mode % 64 == 0) -- no group/other access
+  local token = private and vim.trim(util.read_file(path) or "")
+  if token and #token == TOKEN_LEN and token:match("^%x+$") then
+    return token
+  end
+  local ok, rnd = pcall(vim.uv.random, TOKEN_LEN / 2)
+  if not ok or not rnd then
+    return nil
+  end
+  token = rnd:gsub(".", function(c)
+    return ("%02x"):format(c:byte())
+  end)
+  vim.fn.mkdir(vim.fs.dirname(path), "p")
+  os.remove(path)
+  local fd = vim.uv.fs_open(path, "wx", tonumber("600", 8))
+  if fd then
+    vim.uv.fs_write(fd, token, 0)
+    vim.uv.fs_close(fd)
+  end
+  return token
 end
 
 --- The server the diagrams talk to: the one they were set up with, else the
@@ -563,10 +598,16 @@ end
 ---@return boolean
 local function start_server(root)
   local host = config.diagram.host == "localhost" and "127.0.0.1" or config.diagram.host
+  state.token = M.token()
+  if not state.token then
+    util.error("Cannot start the diagram server: no random source for its access token.")
+    return false
+  end
   local server, err = require("lf.diagram.server").start({
     host = host,
     port = config.diagram.port,
     root = root,
+    token = state.token,
     on_open = function(conn)
       local ua = conn.headers and conn.headers["user-agent"] or ""
       trace("viewer user-agent", ua)

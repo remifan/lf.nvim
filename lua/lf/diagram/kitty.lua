@@ -239,8 +239,10 @@ end
 -- escape sequence per frame), inline data otherwise (e.g. over SSH).
 ---------------------------------------------------------------------------
 
-local SLOTS = 4 -- frames in flight; the terminal deletes each file once read
-local slot = 0
+-- Frame files the terminal may not have read yet (it deletes each one it
+-- reads); older ones than this are removed as new frames are written.
+local IN_FLIGHT = 8
+local written = {} ---@type string[]
 local file_dir ---@type string|false?
 
 --- Directory for frame files: memory-backed /dev/shm if available. The
@@ -258,9 +260,38 @@ local function frame_dir()
   return file_dir
 end
 
-local function frame_path(n)
-  -- the name must contain "tty-graphics-protocol" for the terminal to delete it
-  return ("%s/lf-nvim-tty-graphics-protocol-%d-%d.png"):format(frame_dir(), vim.fn.getpid(), n)
+--- Write a frame to a new file only this user can read, under a random name
+--- (the directory is shared: no predictable name to read or plant a link at).
+---@param data string
+---@return string? path
+local function write_frame(data)
+  for _ = 1, 3 do
+    local ok, rnd = pcall(vim.uv.random, 8)
+    if not ok or not rnd then
+      return nil
+    end
+    -- the name must contain "tty-graphics-protocol" for the terminal to delete it
+    local path = ("%s/lf-nvim-tty-graphics-protocol-%s.png"):format(
+      frame_dir(),
+      (rnd:gsub(".", function(c)
+        return ("%02x"):format(c:byte())
+      end))
+    )
+    local fd = vim.uv.fs_open(path, "wx", tonumber("600", 8)) -- O_CREAT|O_EXCL: never an existing file or link
+    if fd then
+      local wrote = vim.uv.fs_write(fd, data, 0)
+      vim.uv.fs_close(fd)
+      if wrote ~= #data then
+        os.remove(path)
+        return nil
+      end
+      written[#written + 1] = path
+      while #written > IN_FLIGHT do
+        os.remove(table.remove(written, 1)) -- (gone already if the terminal read it)
+      end
+      return path
+    end
+  end
 end
 
 --- How frames reach the terminal: "file" or "stream" (`diagram.transfer`;
@@ -283,12 +314,8 @@ end
 ---@return string[]
 local function transmit(keys, png_b64, more_keys)
   if M.transfer() == "file" then
-    slot = slot % SLOTS + 1
-    local path = frame_path(slot)
-    local f = io.open(path, "wb")
-    if f then
-      f:write(vim.base64.decode(png_b64))
-      f:close()
+    local path = write_frame(vim.base64.decode(png_b64))
+    if path then
       return { ("\027_G%s,t=t,q=2;%s\027\\"):format(keys, vim.base64.encode(path)) }
     end
   end
@@ -364,11 +391,10 @@ end
 
 --- Remove frame files the terminal has not picked up.
 function M.cleanup()
-  if frame_dir() then
-    for n = 1, SLOTS do
-      os.remove(frame_path(n))
-    end
+  for _, path in ipairs(written) do
+    os.remove(path)
   end
+  written = {}
 end
 
 --- Free image `id` in the terminal.

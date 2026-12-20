@@ -11,9 +11,9 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: write # the pull request branch
   pull-requests: write
-  actions: write
+  actions: write # keep the schedule alive
 
 env:
   # Keep in sync with .github/workflows/ci.yml
@@ -24,7 +24,11 @@ jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
+      # (no token left in .git for the generator and the npm package to see;
+      # create-pull-request authenticates by itself)
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # Scheduled workflows are disabled after 60 days without repository
       # activity; re-enabling through the API resets that timer.
@@ -41,31 +45,40 @@ jobs:
         run: |
           version="$INPUT_VERSION"
           if [ -z "$version" ]; then
-            version=$(gh api repos/lf-lang/lingua-franca/releases \
-              --jq '[.[] | select(.tag_name != "nightly" and .prerelease == false)][0].tag_name')
+            # newest first, across all pages; sed (not head) reads everything, so gh gets no SIGPIPE
+            version=$(gh api --paginate repos/lf-lang/lingua-franca/releases \
+              --jq '.[] | select(.tag_name != "nightly" and .prerelease == false and .draft == false) | .tag_name' | sed -n 1p)
+          fi
+          if ! [[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::not a Lingua Franca release tag: '$version'"
+            exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Resolved LF version: $version (anchored: $(cat .lf-upstream-version))"
 
       - name: Fetch upstream Xtext grammar
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://raw.githubusercontent.com/lf-lang/lingua-franca/${{ steps.resolve.outputs.version }}/core/src/main/java/org/lflang/LinguaFranca.xtext" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "https://raw.githubusercontent.com/lf-lang/lingua-franca/$VERSION/core/src/main/java/org/lflang/LinguaFranca.xtext" \
             -o "$RUNNER_TEMP/LinguaFranca.xtext"
 
       # A new release is validated even when the grammar is unchanged: new
       # upstream test programs can expose gaps in the tree-sitter grammar.
       - name: Check for changes
         id: check
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           new_hash=$(sha256sum "$RUNNER_TEMP/LinguaFranca.xtext" | cut -d' ' -f1)
           if [ "$new_hash" = "$(cat .xtext-grammar-sha256)" ] && \
-             [ "${{ steps.resolve.outputs.version }}" = "$(cat .lf-upstream-version)" ]; then
+             [ "$VERSION" = "$(cat .lf-upstream-version)" ]; then
             echo "Up to date."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
             echo "$new_hash" > .xtext-grammar-sha256
-            echo "${{ steps.resolve.outputs.version }}" > .lf-upstream-version
+            echo "$VERSION" > .lf-upstream-version
           fi
 
       - uses: actions/setup-python@v7
@@ -87,8 +100,10 @@ jobs:
 
       - name: Fetch upstream test programs
         if: steps.check.outputs.changed == 'true'
+        env:
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          git clone --depth 1 --branch "${{ steps.resolve.outputs.version }}" --filter=blob:none --sparse \
+          git clone --depth 1 --branch "$VERSION" --filter=blob:none --sparse \
             https://github.com/lf-lang/lingua-franca.git "$RUNNER_TEMP/lingua-franca"
           git -C "$RUNNER_TEMP/lingua-franca" sparse-checkout set test
 

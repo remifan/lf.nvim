@@ -6,16 +6,22 @@ on:
     paths:
       - "html/**"
       - ".github/workflows/build-diagram.yml"
+      - ".github/scripts/**"
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  # npm packages run here: read-only token
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v7
         with:
@@ -35,10 +41,35 @@ jobs:
       - name: Package
         run: tar -czf diagram-viewer.tar.gz -C html/dist .
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: diagram-viewer
+          path: diagram-viewer.tar.gz
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-${{ github.workflow }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: diagram-viewer
+
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: diagram-viewer.tar.gz
+
       - name: Publish
-        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          .github/scripts/ensure-release.sh
-          gh release upload artifacts diagram-viewer.tar.gz --repo "$GITHUB_REPOSITORY" --clobber
+        run: .github/scripts/publish.sh diagram-viewer.tar.gz

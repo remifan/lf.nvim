@@ -13,10 +13,13 @@ The title names the LF version the grammar follows; the other files are updated 
 - \`treesitter-<os>-<arch>.{so,dll}\` + \`treesitter.stamp\`: tree-sitter parser (\`:LFTSInstall\`) for
   Linux x64/arm64 (\`.so\`), macOS x64/arm64 (\`darwin\`, \`.so\`) and Windows x64/arm64 (\`win\`, \`.dll\`)
 - \`diagram-viewer.tar.gz\`: diagram viewer (\`:LFDiagram\`)
-- \`queries.zip\`: queries for older plugin versions"
+- \`queries.zip\`: queries for older plugin versions
 
-if ! gh release view artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-  gh release create artifacts --repo "$GITHUB_REPOSITORY" --title "Artifacts for LF ${lf_ver}" --notes "$notes"
-else
+Each file has a \`<file>.sha256\` that lf.nvim checks downloads against, and a build
+provenance attestation: \`gh attestation verify <file> --repo ${GITHUB_REPOSITORY}\`."
+
+# (another workflow may create it at the same moment: then edit theirs)
+if gh release view artifacts --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+  ! gh release create artifacts --repo "$GITHUB_REPOSITORY" --title "Artifacts for LF ${lf_ver}" --notes "$notes"; then
   gh release edit artifacts --repo "$GITHUB_REPOSITORY" --title "Artifacts for LF ${lf_ver}" --notes "$notes"
 fi

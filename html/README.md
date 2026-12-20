@@ -17,11 +17,12 @@ kitty graphics draw it).
 ## How it talks to Neovim
 
 No separate server: `lua/lf/diagram/server.lua` serves `dist/` and a
-WebSocket at `/ws` on localhost (port 8765 by default), and relays the
+WebSocket at `/<token>/ws` on localhost (port 8765 by default; the token is a
+secret path prefix, so the page connects next to its own URL), and relays the
 messages to the LF language server, which builds the diagrams (KLighD's
 `diagram/*` and `keith/*` LSP extensions).
 
-JSON text frames on `/ws`:
+JSON text frames on the WebSocket:
 
 - **page → Neovim:** a Sprotty `ActionMessage` (`{clientId, action}`), which
   Neovim sends to the language server as `diagram/accept`; or

@@ -172,23 +172,55 @@ function M.stop()
   end
 end
 
+local RESTART_POLL_MS = 50
+local RESTART_TIMEOUT_MS = 10000
+
+--- Stop the servers and start new ones for their buffers once the old ones
+--- are gone (vim.lsp.start would attach to a server that is still exiting).
 function M.restart()
-  local bufs = {}
+  local bufs, seen, old = {}, {}, {}
   for _, client in ipairs(vim.lsp.get_clients({ name = M.NAME })) do
-    vim.list_extend(bufs, vim.tbl_keys(client.attached_buffers))
+    old[client.id] = true
+    for b in pairs(client.attached_buffers) do
+      if not seen[b] then
+        seen[b] = true
+        bufs[#bufs + 1] = b
+      end
+    end
     client:stop(true)
   end
   M._warned = false
-  vim.defer_fn(function()
-    if #bufs == 0 and util.is_lf(0) then
-      bufs = { vim.api.nvim_get_current_buf() }
-    end
+  if #bufs == 0 and util.is_lf(0) then
+    bufs = { vim.api.nvim_get_current_buf() }
+  end
+  local function start()
     for _, b in ipairs(bufs) do
       if vim.api.nvim_buf_is_valid(b) then
         M.start(b)
       end
     end
-  end, 500)
+  end
+  local function exiting()
+    return vim.iter(vim.lsp.get_clients({ name = M.NAME })):any(function(c)
+      return old[c.id]
+    end)
+  end
+  local waited = 0
+  local function poll()
+    if not exiting() then
+      return start()
+    end
+    if waited >= RESTART_TIMEOUT_MS then
+      return util.warn(
+        ("The old Lingua Franca language server has not exited after %d s; try :LFRestart again."):format(
+          RESTART_TIMEOUT_MS / 1000
+        )
+      )
+    end
+    waited = waited + RESTART_POLL_MS
+    vim.defer_fn(poll, RESTART_POLL_MS)
+  end
+  poll()
 end
 
 return M

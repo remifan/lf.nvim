@@ -63,7 +63,8 @@ See `:help lf-commands` for the rest.
 sidecar process). Clicking an element jumps to its code. Moving the cursor selects
 the element in the diagram; like in VS Code, turn this on with the sidebar's
 *Text Selects Diagram* or `:LFDiagramSync`. The viewer listens on localhost
-only; over SSH, forward the port (`ssh -L 8765:localhost:8765 …`).
+only, under a secret path (`:LFDiagramStatus` shows the URL); over SSH, forward
+the port (`ssh -L 8765:localhost:8765 …`).
 
 With `:LFDiagram split` (or `float`) the same viewer runs in a headless Chrome
 and is drawn in a Neovim window with the kitty graphics protocol, mouse and

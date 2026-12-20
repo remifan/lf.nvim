@@ -57,7 +57,8 @@ function M.replace(src, dest)
   return ok == true, err
 end
 
---- Download `url` to `dest` atomically (via a temporary file).
+--- Download `url` to `dest` atomically (via a temporary file), checked
+--- against the SHA-256 published next to it (`<url>.sha256`, by CI).
 ---@param url string
 ---@param dest string
 ---@param cb fun(err?: string)
@@ -65,18 +66,29 @@ function M.download(url, dest, cb)
   if vim.fn.executable("curl") == 0 then
     return cb("curl is not installed")
   end
-  local tmp = dest .. ".part"
-  vim.fn.mkdir(vim.fs.dirname(dest), "p")
-  M.run({ "curl", "-fsSL", "--retry", "2", "-o", tmp, url }, {}, function(res)
-    if res.code ~= 0 then
-      os.remove(tmp)
-      return cb(("download of %s failed: %s"):format(url, vim.trim(res.stderr or "")))
+  M.run({ "curl", "-fsSL", "--retry", "2", url .. ".sha256" }, { text = true }, function(sres)
+    local want = sres.code == 0 and (sres.stdout or ""):match("^%s*(%x+)%s*$")
+    if not want or #want ~= 64 then
+      return cb(("no checksum published for %s"):format(url))
     end
-    local ok, err = M.replace(tmp, dest)
-    if not ok then
-      os.remove(tmp)
-    end
-    cb(not ok and err or nil)
+    local tmp = dest .. ".part"
+    vim.fn.mkdir(vim.fs.dirname(dest), "p")
+    M.run({ "curl", "-fsSL", "--retry", "2", "-o", tmp, url }, {}, function(res)
+      if res.code ~= 0 then
+        os.remove(tmp)
+        return cb(("download of %s failed: %s"):format(url, vim.trim(res.stderr or "")))
+      end
+      local data = M.read_file(tmp)
+      if not data or vim.fn.sha256(data) ~= want:lower() then
+        os.remove(tmp)
+        return cb(("%s does not match its published checksum (the release may be updating: try again in a few minutes)"):format(url))
+      end
+      local ok, err = M.replace(tmp, dest)
+      if not ok then
+        os.remove(tmp)
+      end
+      cb(not ok and err or nil)
+    end)
   end)
 end
 

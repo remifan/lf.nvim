@@ -75,6 +75,7 @@ function M.frame_header(opcode, len)
 end
 
 local CHUNK = 4096
+local MAX_MESSAGE = 32 * 1024 * 1024 -- bytes buffered for one message
 
 local function unmask(data, m1, m2, m3, m4)
   local mask = { m1, m2, m3, m4 }
@@ -167,14 +168,18 @@ local function host_allowed(headers, extra_host)
   if not host then
     return false
   end
-  local name = host:match("^%[(.-)%]") or host:match("^([^:]+)")
+  host = host:lower()
+  local v6 = host:match("^%[([%x:%.]+)%]")
+  if v6 then
+    return v6:find(":", 1, true) ~= nil -- IPv6 literal
+  end
+  local name = host:match("^([^:]+)")
   if not name then
     return false
   end
   return name == "localhost"
-    or name == extra_host
+    or name == (extra_host and extra_host:lower())
     or name:match("^%d+%.%d+%.%d+%.%d+$") ~= nil
-    or name:find(":", 1, true) ~= nil -- IPv6 literal
 end
 
 local function http_response(status, ctype, body)
@@ -206,6 +211,7 @@ end
 ---@field host string
 ---@field port integer
 ---@field root string            directory with the static files
+---@field token? string          secret path prefix: only /<token>/... is served
 ---@field on_open? fun(conn: lf.ws.Conn)
 ---@field on_message fun(conn: lf.ws.Conn, text: string)
 ---@field on_close? fun(conn: lf.ws.Conn)
@@ -278,11 +284,33 @@ function Server:_write(conn, data, then_close)
   if conn.closed or conn.sock:is_closing() then
     return
   end
+  if then_close then
+    conn.sock:read_stop() -- nothing more to process from this one
+    conn.done = true
+  end
   conn.sock:write(data, function()
     if then_close then
       self:_drop(conn)
     end
   end)
+end
+
+--- The path of `target` below the token prefix, or nil if it lacks the token.
+---@return string? path, boolean? bare  `bare`: /<token> without the slash
+function Server:_strip_token(target)
+  local path = target:gsub("[?#].*$", "")
+  local token = self.opts.token
+  if not token then
+    return path
+  end
+  local prefix = "/" .. token
+  if path == prefix then
+    return nil, true
+  end
+  if path:sub(1, #prefix + 1) ~= prefix .. "/" then
+    return nil
+  end
+  return path:sub(#prefix + 1)
 end
 
 function Server:_serve_static(conn, method, target, headers)
@@ -292,7 +320,15 @@ function Server:_serve_static(conn, method, target, headers)
   if method ~= "GET" and method ~= "HEAD" then
     return self:_write(conn, http_response("405 Method Not Allowed", "text/plain", "method not allowed"), true)
   end
-  local path = target:gsub("[?#].*$", "")
+  local path, bare = self:_strip_token(target)
+  if bare then
+    local resp = http_response("301 Moved Permanently", "text/plain", "")
+    resp[1] = resp[1]:gsub("\r\n\r\n$", ("\r\nLocation: /%s/\r\n\r\n"):format(self.opts.token))
+    return self:_write(conn, resp, true)
+  end
+  if not path then
+    return self:_write(conn, http_response("404 Not Found", "text/plain", "not found"), true)
+  end
   if path == "/" or path == "" then
     path = "/index.html"
   end
@@ -319,11 +355,14 @@ function Server:_serve_static(conn, method, target, headers)
   self:_write(conn, resp, true)
 end
 
-function Server:_handshake(conn, headers)
-  local host = headers.host or ""
-  local origin = headers.origin
+function Server:_handshake(conn, method, target, headers)
+  local host = (headers.host or ""):lower()
+  local origin = headers.origin and headers.origin:lower()
   if not host_allowed(headers, self.opts.host) or (origin and origin ~= "http://" .. host and origin ~= "https://" .. host) then
     return self:_write(conn, http_response("403 Forbidden", "text/plain", "forbidden"), true)
+  end
+  if method ~= "GET" or self:_strip_token(target) ~= "/ws" then
+    return self:_write(conn, http_response("404 Not Found", "text/plain", "not found"), true)
   end
   local key = headers["sec-websocket-key"]
   if not key then
@@ -345,6 +384,9 @@ function Server:_handshake(conn, headers)
 end
 
 function Server:_process(conn)
+  if conn.done then
+    return
+  end
   if not conn.ws then
     local s, e = conn.buf:find("\r\n\r\n", 1, true)
     if not s then
@@ -360,14 +402,17 @@ function Server:_process(conn)
       return self:_write(conn, http_response("400 Bad Request", "text/plain", "bad request"), true)
     end
     if (headers.upgrade or ""):lower() == "websocket" then
-      self:_handshake(conn, headers)
+      self:_handshake(conn, method, target, headers)
     else
       return self:_serve_static(conn, method, target, headers)
     end
   end
 
+  if #conn.buf > MAX_MESSAGE then -- (a viewer never sends anything near this)
+    return self:_drop(conn)
+  end
   local pos = 1
-  while conn.ws and not conn.closed do
+  while conn.ws and not conn.closed and not conn.done do
     local frame, nextpos = M.decode_frame(conn.buf, pos)
     if not frame then
       break
@@ -390,6 +435,10 @@ function Server:_on_frame(conn, f)
     conn.frag = { op = f.op, parts = { f.payload } }
   elseif f.op == OP.cont and conn.frag then
     table.insert(conn.frag.parts, f.payload)
+    conn.frag.size = (conn.frag.size or 0) + #f.payload
+    if conn.frag.size > MAX_MESSAGE then
+      return self:_drop(conn)
+    end
   else
     return self:_drop(conn) -- protocol error
   end

@@ -97,6 +97,44 @@ test("lsp.jar_path: a pattern matching several jars picks the newest", function(
   eq(source, "lsp.jar_path")
 end)
 
+test("downloads are checked against their published checksum", function()
+  if vim.fn.executable("curl") == 0 then
+    return
+  end
+  local util = require("lf.util")
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  local data = "\0\1binary\255" .. string.rep("x", 5000)
+  local f = assert(io.open(dir .. "/a.bin", "wb"))
+  f:write(data)
+  f:close()
+  local function get(sum)
+    os.remove(dir .. "/a.bin.sha256")
+    if sum then
+      vim.fn.writefile({ sum }, dir .. "/a.bin.sha256")
+    end
+    local dest, done = dir .. "/out/a.bin", nil
+    os.remove(dest)
+    util.download("file://" .. dir .. "/a.bin", dest, function(err)
+      done = err or false
+    end)
+    vim.wait(5000, function()
+      return done ~= nil
+    end)
+    return done, util.read_file(dest)
+  end
+  local err, got = get(vim.fn.sha256(data))
+  eq(err, false, "verified download")
+  eq(got, data)
+  err, got = get(vim.fn.sha256("something else"))
+  assert(err and err:find("checksum"), tostring(err))
+  eq(got, nil, "a mismatching file is not kept")
+  err, got = get(nil)
+  assert(err and err:find("no checksum"), tostring(err))
+  eq(got, nil)
+  vim.fn.delete(dir, "rf")
+end)
+
 test("util helpers", function()
   local util = require("lf.util")
   eq(util.relative("/p/src", "/p/src/lib/A.lf"), "lib/A.lf")
@@ -140,7 +178,7 @@ end)
 -- Integration: HTTP + WebSocket server (with a tiny Lua client)
 ---------------------------------------------------------------------------
 
-local function ws_client(port, headers)
+local function ws_client(port, headers, path)
   local S = require("lf.diagram.server")
   local c = { buf = "", frames = {}, status = nil }
   local sock = vim.uv.new_tcp()
@@ -169,7 +207,7 @@ local function ws_client(port, headers)
       end
     end)
     sock:write(
-      "GET /ws HTTP/1.1\r\nHost: "
+      "GET " .. (path or "/ws") .. " HTTP/1.1\r\nHost: "
         .. (headers.host or ("127.0.0.1:" .. port))
         .. "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
         .. (headers.origin and ("Origin: " .. headers.origin .. "\r\n") or "")
@@ -202,6 +240,7 @@ test("diagram server: static files, websocket echo, origin checks", function()
     host = "127.0.0.1",
     port = 0,
     root = dir,
+    token = "s3cr3t",
     on_message = function(conn, text)
       srv:send(conn, "echo:" .. text)
     end,
@@ -210,7 +249,8 @@ test("diagram server: static files, websocket echo, origin checks", function()
   local function http(path, host)
     local res
     vim.system(
-      { "curl", "-s", "-w", "\n%{http_code}", "-H", "Host: " .. (host or "localhost"), ("http://127.0.0.1:%d%s"):format(srv.port, path) },
+      -- (--path-as-is: curl would resolve /../ itself)
+      { "curl", "-s", "--path-as-is", "-w", "\n%{http_code}", "-H", "Host: " .. (host or "localhost"), ("http://127.0.0.1:%d%s"):format(srv.port, path) },
       { text = true },
       function(r)
         res = r.stdout
@@ -222,12 +262,28 @@ test("diagram server: static files, websocket echo, origin checks", function()
     return res
   end
   if vim.fn.executable("curl") == 1 then
-    assert(http("/"):find("viewer"), "index served")
-    assert(http("/../../etc/passwd"):find("404$"), "no traversal")
-    assert(http("/", "attacker.example"):find("403$"), "DNS rebinding blocked")
+    assert(http("/s3cr3t/"):find("viewer"), "index served")
+    assert(http("/s3cr3t"):find("301$"), "redirect to the directory")
+    assert(http("/"):find("404$"), "nothing without the token")
+    assert(http("/index.html"):find("404$"), "nothing without the token")
+    assert(http("/wrong/"):find("404$"), "nothing with another token")
+    assert(http("/s3cr3t/../../etc/passwd"):find("404$"), "no traversal")
+    assert(http("/s3cr3t/", "attacker.example"):find("403$"), "DNS rebinding blocked")
+    assert(http("/s3cr3t/", "LOCALHOST"):find("viewer"), "host names are case-insensitive")
+    assert(http("/s3cr3t/", "[evil:host]"):find("403$"), "only real IPv6 literals")
   end
 
-  local good = ws_client(srv.port, { origin = "http://127.0.0.1:" .. srv.port })
+  local function status(c)
+    vim.wait(3000, function()
+      return c.status ~= nil
+    end)
+    return c.status
+  end
+  local origin = { origin = "http://127.0.0.1:" .. srv.port }
+  local tokenless = ws_client(srv.port, origin)
+  eq(status(tokenless), "404", "no WebSocket without the token")
+  tokenless.close()
+  local good = ws_client(srv.port, origin, "/s3cr3t/ws")
   vim.wait(3000, function()
     return good.status ~= nil
   end)
@@ -240,7 +296,7 @@ test("diagram server: static files, websocket echo, origin checks", function()
   end)
   eq(good.frames, { "echo:hi", "echo:" .. big })
 
-  local evil = ws_client(srv.port, { origin = "http://evil.example" })
+  local evil = ws_client(srv.port, { origin = "http://evil.example" }, "/s3cr3t/ws")
   vim.wait(3000, function()
     return evil.status ~= nil
   end)
@@ -388,6 +444,45 @@ test("build: a server that stops mid-build doesn't block the next build", functi
   assert(ok, err)
 end)
 
+test(":LFRestart starts the new server once the old one has exited", function()
+  local lsp = require("lf.lsp")
+  local saved = { get_clients = vim.lsp.get_clients, start = lsp.start }
+  open(fixtures .. "/Hello.lf")
+  local buf = vim.api.nvim_get_current_buf()
+  local gone, stopped, started = false, 0, {}
+  local function client(id)
+    return {
+      id = id,
+      attached_buffers = { [buf] = true },
+      stop = function()
+        stopped = stopped + 1
+      end,
+    }
+  end
+  local clients = { client(1), client(2) } -- two servers sharing a buffer
+  vim.lsp.get_clients = function()
+    return gone and {} or clients
+  end
+  lsp.start = function(b)
+    started[#started + 1] = { b = b, gone = gone }
+  end
+  local ok, err = pcall(function()
+    lsp.restart()
+    eq(stopped, 2)
+    vim.defer_fn(function()
+      gone = true
+    end, 800) -- a server slower to exit than the old fixed 500 ms
+    vim.wait(700)
+    eq(#started, 0, "not started while the old server is exiting")
+    assert(vim.wait(1000, function()
+      return #started > 0
+    end), "started after the exit")
+    eq(started, { { b = buf, gone = true } }, "once per buffer")
+  end)
+  vim.lsp.get_clients, lsp.start = saved.get_clients, saved.start
+  assert(ok, err)
+end)
+
 test("library files are discovered", function()
   local files = require("lf.library").library_files(vim.fs.dirname(fixtures))
   eq(#files, 1)
@@ -450,7 +545,12 @@ test("diagram: after a jump the server forgets the selection, so a re-click jump
     open(fixtures .. "/Hello.lf")
     D.open("browser")
     local port = tonumber(D.url():match(":(%d+)"))
-    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port })
+    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port }, D.url():match("^http://[^/]+(/.*)$") .. "ws")
+    local token = D.url():match("^http://localhost:%d+/(%x+)/$")
+    assert(token and #token == 32, "the URL carries a 32-digit token: " .. D.url())
+    local file = vim.fn.stdpath("state") .. "/lf-diagram-token"
+    eq(vim.uv.fs_stat(file).mode % 512, tonumber("600", 8), "the token file is private")
+    eq(D.token(), token, "the token is kept (tabs reconnect after a restart)")
     vim.wait(3000, function()
       return tab.status ~= nil
     end)
@@ -527,7 +627,7 @@ test("diagram: one refresh per file switch; a model of another file is asked aga
     open(fixtures .. "/Hello.lf")
     D.open("browser")
     local port = tonumber(D.url():match(":(%d+)"))
-    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port })
+    local tab = ws_client(port, { origin = "http://127.0.0.1:" .. port }, D.url():match("^http://[^/]+(/.*)$") .. "ws")
     vim.wait(3000, function()
       return tab.status ~= nil
     end)
@@ -820,8 +920,24 @@ test("kitty: frames swap without blanking; file transfer", function()
     local f = assert(io.open(path, "rb"))
     eq(f:read("*a"), vim.base64.decode(a), "file holds the PNG")
     f:close()
+    eq(vim.uv.fs_stat(path).mode % 512, tonumber("600", 8), "only the user can read frames")
+    -- every frame gets a new random name; old unread ones don't pile up
+    local paths = { [path] = true }
+    for _ = 1, 12 do
+      kitty.show(7, a, 10, 4)
+      local p = vim.base64.decode(last():match("t=t,q=2;(.-)\027\\") or "")
+      assert(p ~= "" and not paths[p], "a new name per frame: " .. p)
+      paths[p] = true
+    end
+    local left = 0
+    for p in pairs(paths) do
+      left = left + (vim.uv.fs_stat(p) and 1 or 0)
+    end
+    assert(left <= 8, "at most 8 frames wait for the terminal, got " .. left)
     kitty.cleanup()
-    eq(vim.uv.fs_stat(path), nil, "cleanup removes unread frames")
+    for p in pairs(paths) do
+      eq(vim.uv.fs_stat(p), nil, "cleanup removes unread frames")
+    end
   end)
   vim.api.nvim_list_uis, vim.api.nvim_ui_send = api.uis, api.send
   for k, v in pairs(env) do
@@ -890,7 +1006,7 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   vim.fn.mkdir(dir, "p")
   vim.fn.writefile({
     "<html><body style='margin:0;background:#3a6'><div id='header' style='height:45px'>x</div><script>",
-    "const ws = new WebSocket('ws://' + location.host + '/ws');",
+    "const ws = new WebSocket('ws://' + location.host + location.pathname.replace(/[^/]*$/, '') + 'ws');",
     "const send = (o) => ws.readyState === 1 ? ws.send(JSON.stringify(o)) : ws.addEventListener('open', () => ws.send(JSON.stringify(o)));",
     "const header = () => getComputedStyle(document.getElementById('header')).display;",
     "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight, animate: window.lfNvim && window.lfNvim.animate }));",
@@ -902,6 +1018,7 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
     host = "127.0.0.1",
     port = 0,
     root = dir,
+    token = "t0ken",
     on_open = function(conn)
       agents[#agents + 1] = conn.headers["user-agent"]
     end,
@@ -909,7 +1026,7 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
       events[#events + 1] = vim.json.decode(text)
     end,
   }))
-  local url = ("http://127.0.0.1:%d/"):format(srv.port)
+  local url = ("http://127.0.0.1:%d/t0ken/"):format(srv.port)
   open(fixtures .. "/Hello.lf")
   local code_win = vim.api.nvim_get_current_win()
 

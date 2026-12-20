@@ -66,7 +66,8 @@ function main(): void {
         if (dispatcher) void requestModel(dispatcher, 'lf.nvim');
     };
 
-    const connection = new DiagramConnection(`${scheme}://${location.host}/ws`, (action) => {
+    // next to the page: its path carries the access token (/<token>/ws)
+    const connection = new DiagramConnection(`${scheme}://${location.host}${location.pathname.replace(/[^/]*$/, '')}ws`, (action) => {
         switch (action.kind) {
             case 'lf/refresh':
                 refresh();
