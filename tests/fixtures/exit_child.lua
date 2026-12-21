@@ -66,6 +66,15 @@ if scenario == "restart" then
     local c = vim.lsp.get_client_by_id(id)
     return c ~= nil and c.initialized
   end, 10), "other server not initialized")
+  -- (Neovim 0.11 waits for it but never stops it: do that after the wait)
+  vim.api.nvim_create_autocmd("VimLeave", {
+    callback = function()
+      local c = vim.lsp.get_client_by_id(id)
+      if c then
+        c:stop(true)
+      end
+    end,
+  })
   require("lf.lsp").restart()
   vim.cmd("qa!")
 elseif scenario == "killed" then
