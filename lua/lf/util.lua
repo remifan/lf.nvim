@@ -180,6 +180,20 @@ function M.exists(path)
   return vim.uv.fs_stat(path) ~= nil
 end
 
+--- Whether `path` is the directory `dir` or inside it (links resolved; both
+--- must exist). Compares whole path components: /a/b-c is not inside /a/b.
+---@param path string
+---@param dir string
+---@return boolean
+function M.is_inside(path, dir)
+  local p, d = vim.uv.fs_realpath(path), vim.uv.fs_realpath(dir)
+  if not p or not d then
+    return false
+  end
+  p, d = vim.fs.normalize(p), vim.fs.normalize(d)
+  return p == d or vim.startswith(p, d:sub(-1) == "/" and d or d .. "/")
+end
+
 --- sha256 of the concatenated content of several files, i.e. the same as
 --- `cat FILES... | sha256sum` (used to match stamps published by CI).
 ---@param paths string[]

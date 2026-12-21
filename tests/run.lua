@@ -208,6 +208,21 @@ test("util helpers", function()
   eq(util.project_root(bufnr), vim.fs.dirname(fixtures), "root is the parent of src/")
 end)
 
+test("util.is_inside compares whole path components", function()
+  local util = require("lf.util")
+  local base = tmp .. "/inside"
+  vim.fn.mkdir(base .. "/plugin/queries", "p")
+  vim.fn.mkdir(base .. "/plugin-data", "p")
+  eq(util.is_inside(base .. "/plugin/queries", base .. "/plugin"), true, "subdirectory")
+  eq(util.is_inside(base .. "/plugin", base .. "/plugin"), true, "itself")
+  eq(util.is_inside(base .. "/plugin-data", base .. "/plugin"), false, "a sibling with the same prefix")
+  eq(util.is_inside(base .. "/missing", base .. "/plugin"), false, "a path that doesn't exist")
+  if vim.fn.has("win32") == 0 then
+    vim.uv.fs_symlink(base .. "/plugin", base .. "/link")
+    eq(util.is_inside(base .. "/link/queries", base .. "/plugin"), true, "through a link")
+  end
+end)
+
 test("websocket primitives", function()
   local S = require("lf.diagram.server")
   local function hex(s)
@@ -278,10 +293,20 @@ local function ws_client(port, headers, path)
     sock:write(hdr .. table.concat(out))
   end
   --- A masked frame; `fin = false` leaves the message open for more.
-  function c.send_frame(op, payload, fin)
+  local function frame(op, payload, fin)
     local hdr = S.frame_header(op, #payload)
     local b1 = fin == false and bit.band(hdr:byte(1), 0x7f) or hdr:byte(1)
-    sock:write(string.char(b1, hdr:byte(2) + 128) .. hdr:sub(3) .. "\0\0\0\0" .. payload)
+    return string.char(b1, hdr:byte(2) + 128) .. hdr:sub(3) .. "\0\0\0\0" .. payload
+  end
+  function c.send_frame(op, payload, fin)
+    sock:write(frame(op, payload, fin))
+  end
+  --- Several frames in one write, as the server may read them at once.
+  ---@param frames { [1]: integer, [2]: string, [3]: boolean? }[]
+  function c.send_frames(frames)
+    sock:write(table.concat(vim.tbl_map(function(f)
+      return frame(f[1], f[2], f[3])
+    end, frames)))
   end
   function c.close()
     if not sock:is_closing() then
@@ -310,11 +335,14 @@ test("diagram server: static files, websocket echo, origin checks", function()
   local function http(path, host)
     local res
     vim.system(
-      -- (--path-as-is: curl would resolve /../ itself)
-      { "curl", "-s", "--path-as-is", "-w", "\n%{http_code}", "-H", "Host: " .. (host or "localhost"), ("http://127.0.0.1:%d%s"):format(srv.port, path) },
+      -- (--path-as-is: curl would resolve /../ itself; -i, not -w '%{http_code}':
+      -- MSYS2's curl on Windows expands the braces)
+      { "curl", "-s", "-i", "--path-as-is", "-H", "Host: " .. (host or "localhost"), ("http://127.0.0.1:%d%s"):format(srv.port, path) },
       { text = true },
       function(r)
-        res = r.stdout
+        local out = (r.stdout or ""):gsub("\r\n", "\n")
+        local code = out:match("^HTTP/%S+ (%d+)") or "?"
+        res = (out:match("\n\n(.*)$") or "") .. "\n" .. code
       end
     )
     vim.wait(5000, function()
@@ -390,8 +418,7 @@ test("diagram server: static files, websocket echo, origin checks", function()
     return c
   end
   local fits = client()
-  fits.send_frame(S.OP.text, string.rep("a", 500), false)
-  fits.send_frame(S.OP.cont, string.rep("b", 500), true)
+  fits.send_frames({ { S.OP.text, string.rep("a", 500), false }, { S.OP.cont, string.rep("b", 500), true } })
   vim.wait(3000, function()
     return #fits.frames == 1
   end)

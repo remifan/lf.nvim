@@ -14,10 +14,12 @@ local function note(s)
 end
 note("start " .. vim.fn.getpid())
 
+-- (not io.stdout: on Windows it turns \n into \r\n)
+local stdout = assert(vim.uv.new_pipe(false))
+stdout:open(1)
 local function send(msg)
   local body = vim.json.encode(msg)
-  io.stdout:write(("Content-Length: %d\r\n\r\n%s"):format(#body, body))
-  io.stdout:flush()
+  stdout:write(("Content-Length: %d\r\n\r\n%s"):format(#body, body))
 end
 
 local function handle(msg)

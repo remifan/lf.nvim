@@ -193,10 +193,10 @@ The client is named `lf_ls`; use `lsp.on_attach` or an |LspAttach| autocmd
 for your own mappings. Progress is published as |LspProgress| events.
 
 On quit, Neovim waits for the server to exit (up to 3 s, then stops it).
-On Linux the server is started through `setpriv --pdeathsig TERM` (from
-util-linux), so it is also stopped when Neovim is killed or crashes; a
-wrapper script used as `lsp.java_cmd` must `exec` java for this. Elsewhere,
-or without `setpriv`, a server whose Neovim was killed keeps running.
+When Neovim is killed or crashes, the server is stopped too on Windows,
+and on Linux through `setpriv --pdeathsig TERM` (from util-linux; a wrapper
+script used as `lsp.java_cmd` must `exec` java for this). On macOS, or
+Linux without `setpriv`, it keeps running.
 
 ==============================================================================
 6. DIAGRAMS                                                       *lf-diagram*

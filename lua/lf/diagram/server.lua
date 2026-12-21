@@ -422,9 +422,6 @@ function Server:_process(conn)
     end
   end
 
-  if #conn.buf > self.max_message + 14 then -- (a viewer never sends anything near this)
-    return self:_drop(conn)
-  end
   local pos = 1
   while conn.ws and not conn.closed and not conn.done do
     local frame, nextpos = M.decode_frame(conn.buf, pos)
@@ -435,6 +432,11 @@ function Server:_process(conn)
     self:_on_frame(conn, frame)
   end
   conn.buf = conn.buf:sub(pos)
+  -- what is left is one incomplete frame: no frame may exceed the limit
+  -- (checked after the complete frames: one read can hold several)
+  if #conn.buf > self.max_message + 14 and not conn.closed then
+    return self:_drop(conn)
+  end
 end
 
 function Server:_on_frame(conn, f)

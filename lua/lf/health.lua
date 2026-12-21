@@ -33,7 +33,7 @@ function M.check()
     h.warn("Parser not installed", { "Open a .lf file or run :LFTSInstall" })
   end
   local queries = vim.api.nvim_get_runtime_file("queries/lf/highlights.scm", true)
-  if queries[1] and vim.startswith(vim.uv.fs_realpath(queries[1]) or "", vim.uv.fs_realpath(util.root()) or "?") then
+  if queries[1] and util.is_inside(queries[1], util.root()) then
     h.ok("Queries: " .. vim.fs.dirname(queries[1]))
   elseif queries[1] then
     h.warn("Queries are shadowed by " .. vim.fs.dirname(queries[1]), { "Delete that directory (a copy installed by an older lf.nvim or nvim-treesitter)" })

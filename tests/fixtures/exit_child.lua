@@ -9,7 +9,12 @@ if vim.env.LF_TEST_NO_PDEATHSIG then
 end
 vim.cmd("runtime! plugin/lf*.lua ftdetect/*.lua")
 require("lf").setup({
-  lsp = { jar_path = dir .. "/lsp-9.9.9-all.jar", java_cmd = vim.v.progpath, java_args = { "-l", fake } },
+  lsp = {
+    enabled = true, -- (off by default on Windows)
+    jar_path = dir .. "/lsp-9.9.9-all.jar",
+    java_cmd = vim.v.progpath,
+    java_args = { "-l", fake },
+  },
 })
 
 local function lf_client()

@@ -133,8 +133,7 @@ end
 --- :checkhealth lf).
 local function cleanup_legacy()
   local dir = vim.fs.joinpath(vim.fn.stdpath("data"), "site", "queries", "lf")
-  local real, plugin = vim.uv.fs_realpath(dir), vim.uv.fs_realpath(util.root())
-  if not real or not plugin or vim.startswith(real, plugin) then
+  if not util.exists(dir) or util.is_inside(dir, util.root()) then
     return
   end
   local head = (util.read_file(vim.fs.joinpath(dir, "highlights.scm")) or ""):sub(1, 80)
