@@ -622,6 +622,148 @@ test(":LFRestart: each project once its old server has exited; :LFStop cancels",
   assert(ok, err)
 end)
 
+test("language server command: stopped with its Neovim", function()
+  local lsp, config = require("lf.lsp"), require("lf.config")
+  local saved = vim.lsp.start
+  local started
+  vim.lsp.start = function(cfg)
+    started = cfg
+  end
+  local jar = tmp .. "/lsp-9.9.9-all.jar"
+  vim.fn.writefile({}, jar)
+  local buf = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_buf_set_name(buf, tmp .. "/Command.lf")
+  vim.api.nvim_buf_call(buf, function()
+    vim.cmd("noautocmd setlocal filetype=lf")
+  end)
+  local ok, err = pcall(function()
+    config.setup({ lsp = { jar_path = jar, java_cmd = "sh", java_args = { "-Xmx1G" } } })
+    lsp._start_now(buf)
+    assert(started, "server started")
+    assert(type(started.exit_timeout) == "number" and started.exit_timeout > 0, "waits for the server on quit")
+    local tail = { "sh", "-Xmx1G", "-jar", jar }
+    if vim.uv.os_uname().sysname == "Linux" and vim.fn.executable("setpriv") == 1 then
+      eq(started.cmd, vim.list_extend({ "setpriv", "--pdeathsig", "TERM", "--" }, tail), "cmd")
+    else
+      eq(vim.list_slice(started.cmd, #started.cmd - 3), tail, "cmd")
+    end
+  end)
+  vim.lsp.start = saved
+  vim.api.nvim_buf_delete(buf, { force = true })
+  config.setup({})
+  assert(ok, err)
+end)
+
+test("language servers: none left after Neovim quits or is killed", function()
+  -- a child Neovim per scenario, with a fake server that (like the real
+  -- one) keeps running when its input closes
+  local base = tmp .. "/exit"
+  local pids = {} ---@type integer[]
+  local function alive(pid)
+    local ok, _, name = vim.uv.kill(pid, 0)
+    return ok == 0 or name ~= "ESRCH"
+  end
+  local function log(jar)
+    local lines = vim.fn.filereadable(jar .. ".log") == 1 and vim.fn.readfile(jar .. ".log") or {}
+    for _, l in ipairs(lines) do
+      local pid = tonumber(l:match("^start (%d+)"))
+      if pid and not vim.tbl_contains(pids, pid) then
+        pids[#pids + 1] = pid
+      end
+    end
+    return lines
+  end
+  local function gone(jar)
+    local left = {}
+    for _, l in ipairs(log(jar)) do
+      local pid = tonumber(l:match("^start (%d+)"))
+      if pid then
+        left[#left + 1] = pid
+      end
+    end
+    return vim.wait(3000, function()
+      return not vim.iter(left):any(alive)
+    end, 20)
+  end
+  local no_pdeathsig = false
+  local function child(scenario)
+    local dir = base .. "/" .. scenario .. (no_pdeathsig and "-no-pdeathsig" or "")
+    vim.fn.mkdir(dir .. "/src", "p")
+    vim.fn.writefile({ "target C", "main reactor {}" }, dir .. "/src/Main.lf")
+    vim.fn.writefile({}, dir .. "/lsp-9.9.9-all.jar")
+    local env = {
+      LF_TEST_ROOT = root,
+      LF_TEST_DIR = dir,
+      LF_TEST_SCENARIO = scenario,
+      LF_TEST_OTHER = dir .. "-other-deaf",
+      LF_TEST_NO_PDEATHSIG = no_pdeathsig and "1" or nil,
+    }
+    vim.fn.mkdir(env.LF_TEST_OTHER, "p")
+    local cmd = { vim.v.progpath, "--headless", "-u", "NONE", "-i", "NONE", "-n" }
+    vim.list_extend(cmd, { "--cmd", "set rtp^=" .. root, "--cmd", "filetype plugin on" })
+    vim.list_extend(cmd, { "-c", "luafile " .. root .. "/tests/fixtures/exit_child.lua" })
+    return vim.system(cmd, { env = env, text = true }), dir .. "/lsp-9.9.9-all.jar"
+  end
+  local function run(scenario)
+    local t0 = vim.uv.hrtime()
+    local proc, jar = child(scenario)
+    local res = proc:wait(20000)
+    eq(res.code, 0, scenario .. ": child exit code (" .. (res.stderr or "") .. ")")
+    local took = (vim.uv.hrtime() - t0) / 1e6
+    return jar, took
+  end
+
+  local function quits(how)
+    local jar, ms = run("quit")
+    assert(gone(jar), how .. "quit: server still running")
+    local lines = log(jar)
+    assert(
+      vim.tbl_contains(lines, "shutdown") and vim.tbl_contains(lines, "exit"),
+      how .. "quit: not shut down: " .. table.concat(lines, ", ")
+    )
+    assert(ms < 2500, ("%squit: took %d ms"):format(how, ms))
+
+    jar = run("starting-slow")
+    assert(gone(jar), how .. "quit while starting: server still running")
+
+    jar, ms = run("unanswered-deaf")
+    assert(gone(jar), how .. "server not answering shutdown: still running")
+    assert(ms < 8000, ("%sserver not answering shutdown: quit took %d ms"):format(how, ms))
+
+    jar = run("restart")
+    assert(gone(jar), how .. "quit right after a restart: server still running")
+    eq(#vim.tbl_filter(function(l)
+      return l:match("^start ")
+    end, log(jar)), 1, how .. "quit right after a restart: servers started")
+    assert(gone(vim.fs.dirname(jar) .. "-other-deaf/x.jar"), how .. "the other server still running")
+  end
+
+  local ok, err = pcall(function()
+    quits("")
+    no_pdeathsig = true
+    quits("without setpriv: ")
+    no_pdeathsig = false
+
+    if vim.uv.os_uname().sysname == "Linux" and vim.fn.executable("setpriv") == 1 then
+      local proc, jar = child("killed")
+      assert(vim.wait(10000, function()
+        return vim.fn.filereadable(base .. "/killed/ready") == 1
+      end, 20), "killed: child not ready")
+      vim.uv.kill(proc.pid, "sigkill")
+      proc:wait(5000)
+      assert(gone(jar), "Neovim killed: server still running")
+    else
+      print("     (skipped: Neovim killed, needs Linux with setpriv)")
+    end
+  end)
+  for _, pid in ipairs(pids) do -- (only the fake servers this test started)
+    if alive(pid) then
+      vim.uv.kill(pid, "sigkill")
+    end
+  end
+  assert(ok, err)
+end)
+
 test("library files are discovered", function()
   local files = require("lf.library").library_files(vim.fs.dirname(fixtures))
   eq(#files, 1)

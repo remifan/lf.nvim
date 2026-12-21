@@ -90,16 +90,27 @@ local handlers = {
   ["notify/sendLibraryReactors"] = function() end,
 }
 
---- Start (or reuse) the language server for `bufnr`.
----@param bufnr? integer
----@return integer? client_id
+-- The server keeps running when its input closes: it must be told to exit
+-- ("shutdown", then "exit") or be stopped. On quit, Neovim 0.11 sends
+-- "shutdown" but doesn't wait for the answer, so "exit" never goes out;
+-- 0.12 skips servers still starting. Wait for them up to this long (they
+-- exit in well under a second), then stop them.
+local EXIT_TIMEOUT_MS = 3000
+
+--- LF clients, also those still starting (get_clients leaves them out).
+local function all_clients()
+  return vim.lsp.get_clients({ name = M.NAME, _uninitialized = true })
+end
+
 -- A restart in progress: per old server, the buffers to start a new one for
 -- once it has exited.
 ---@type { groups: { id: integer, root?: string, bufs: integer[] }[] }?
 local restarting
 local restart_gen = 0
 
+--- Start (or reuse) the language server for `bufnr`.
 ---@param bufnr? integer
+---@return integer? client_id
 function M.start(bufnr)
   bufnr = (bufnr == nil or bufnr == 0) and vim.api.nvim_get_current_buf() or bufnr
   if restarting and util.is_lf(bufnr) then
@@ -118,10 +129,61 @@ function M.start(bufnr)
   return M._start_now(bufnr)
 end
 
+--- Whether the kernel can stop the server when this Neovim dies, however
+--- it dies (`kill -9` included): Linux, with util-linux's setpriv.
+--- (nil: not checked yet; the tests set it to false.)
+---@type boolean?
+M._pdeathsig = nil
+
+local function has_pdeathsig()
+  if M._pdeathsig == nil then
+    M._pdeathsig = vim.uv.os_uname().sysname == "Linux"
+      and vim.fn.executable("setpriv") == 1
+      and (vim.fn.system({ "setpriv", "--help" }) or ""):find("--pdeathsig", 1, true) ~= nil
+  end
+  return M._pdeathsig
+end
+
+--- Stop the LF servers when Neovim quits: wait for those told to shut down,
+--- stop those still starting, and stop any left after EXIT_TIMEOUT_MS.
+--- (Registered after vim.lsp's own exit handler, so it runs after it.)
+local function on_vim_leave()
+  restart_gen = restart_gen + 1 -- (no restart from here on)
+  restarting = nil
+  local waiting = {}
+  for _, client in ipairs(all_clients()) do
+    if not client:is_stopped() then
+      if client.initialized then
+        waiting[#waiting + 1] = client
+      else
+        client:stop(true) -- (can't take "shutdown" yet)
+      end
+    end
+  end
+  if #waiting == 0 then
+    return
+  end
+  vim.wait(EXIT_TIMEOUT_MS, function()
+    return vim.iter(waiting):all(function(c)
+      return c:is_stopped()
+    end)
+  end, 10)
+  for _, client in ipairs(waiting) do
+    if not client:is_stopped() then
+      client:stop(true)
+    end
+  end
+end
+
+local exit_handler_set = false
+
 ---@param bufnr integer
 function M._start_now(bufnr)
   if not util.is_lf(bufnr) or vim.bo[bufnr].buftype ~= "" then
     return
+  end
+  if vim.v.exiting ~= vim.NIL then
+    return -- (e.g. a restart finishing while Neovim quits: nobody would stop it)
   end
   local jar = M.find_jar()
   if not jar then
@@ -142,7 +204,23 @@ function M._start_now(bufnr)
     return
   end
 
-  local cmd = { config.lsp.java_cmd }
+  if not exit_handler_set then
+    exit_handler_set = true
+    local _ = vim.lsp.get_clients -- (loads vim.lsp, whose exit handler must come first)
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = vim.api.nvim_create_augroup("lf.lsp.exit", { clear = true }),
+      desc = "lf.nvim: stop the Lingua Franca language servers",
+      callback = on_vim_leave,
+    })
+  end
+
+  local cmd = {}
+  if has_pdeathsig() then
+    -- the kernel sends the server SIGTERM when this Neovim dies (a wrapper
+    -- script as java_cmd must exec java for this to reach it)
+    cmd = { "setpriv", "--pdeathsig", "TERM", "--" }
+  end
+  cmd[#cmd + 1] = config.lsp.java_cmd
   vim.list_extend(cmd, config.lsp.java_args or {})
   vim.list_extend(cmd, { "-jar", jar })
 
@@ -156,6 +234,7 @@ function M._start_now(bufnr)
     settings = config.lsp.settings,
     handlers = handlers,
     on_attach = config.lsp.on_attach,
+    exit_timeout = EXIT_TIMEOUT_MS,
     on_exit = vim.schedule_wrap(function(code, _, client_id)
       require("lf.build").on_client_exit(client_id)
       if package.loaded["lf.diagram"] then
@@ -191,16 +270,22 @@ function M.require_client(bufnr)
   return client
 end
 
---- LF clients, also those still starting (get_clients leaves them out).
-local function all_clients()
-  return vim.lsp.get_clients({ name = M.NAME, _uninitialized = true })
-end
-
 function M.stop()
   restart_gen = restart_gen + 1 -- (cancels a restart waiting for old servers)
   restarting = nil
+  local legacy = vim.fn.has("nvim-0.12") == 0
   for _, client in ipairs(all_clients()) do
     client:stop()
+    if legacy then
+      -- (Neovim 0.11 never escalates a "shutdown" that isn't answered)
+      local id = client.id
+      vim.defer_fn(function()
+        local c = vim.lsp.get_client_by_id(id)
+        if c and not c:is_stopped() then
+          c:stop(true)
+        end
+      end, EXIT_TIMEOUT_MS)
+    end
   end
 end
 
