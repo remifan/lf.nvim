@@ -26,6 +26,7 @@ local STREAM_BYTES_PER_MS = 1000
 -- arrive, and delays the ones after it.
 local FIRST_QUIET_MS = 200
 local FIRST_WAIT_MS = 3000
+M._first_wait_ms = FIRST_WAIT_MS -- (tests)
 -- In tmux: how soon after an image update to check that tmux did not drop it
 -- (it does when the terminal falls behind), and the longest wait between
 -- attempts while it keeps doing so.
@@ -87,6 +88,7 @@ local state = {
   cost = 0, -- bytes written for the last image update
   timer = nil, ---@type uv.uv_timer_t?
   filled = nil, ---@type string?  what the buffer holds: "<cols>x<rows>" placeholders or "blank ..."
+  page_model = false, -- the viewer in the page (loading or loaded) got a model
   first = nil, ---@type { model: boolean, timer: uv.uv_timer_t }?  first picture of a page, pending
   check = nil, ---@type uv.uv_timer_t?
   discarded = nil, ---@type integer?  bytes tmux had dropped when last checked
@@ -310,13 +312,14 @@ local function first_wait()
   if state.first then
     first_done()
   end
-  local f = { model = false, timer = assert(vim.uv.new_timer()) }
+  -- (the model can come before the load event is handled here)
+  local f = { model = state.page_model, timer = assert(vim.uv.new_timer()) }
   state.first = f
   vim.defer_fn(function()
     if state.first == f then
       first_done()
     end
-  end, FIRST_WAIT_MS)
+  end, M._first_wait_ms)
 end
 
 local function new_frame(data)
@@ -333,6 +336,7 @@ end
 
 --- The viewer in the page got a model (called by lf.diagram).
 function M.on_model()
+  state.page_model = true
   if state.first then
     state.first.model = true
   end
@@ -376,6 +380,7 @@ local function on_event(method, params)
         if state.load_retries <= LOAD_RETRIES and state.url then
           vim.defer_fn(function()
             if chrome == state.chrome then
+              state.page_model = false
               chrome:send("Page.navigate", { url = state.url })
             end
           end, LOAD_RETRY_MS * state.load_retries)
@@ -969,6 +974,7 @@ local function start_chrome(url, cb)
     if state.chrome ~= chrome or not state.grid then
       return cb()
     end
+    state.page_model = false
     chrome:open(url, {
       size = { width = state.grid.width, height = state.grid.height },
       inject = inject(),

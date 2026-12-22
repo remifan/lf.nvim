@@ -1508,6 +1508,8 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   local code_win = vim.api.nvim_get_current_win()
 
   local err = false
+  local first_wait_ms = view._first_wait_ms
+  view._first_wait_ms = 60000 -- (its limit must not stand in for the model below)
   view.show("split", url, function(e)
     err = e
   end)
@@ -1525,9 +1527,10 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(#shown, 0, "no picture of the page before its model")
   view.on_model()
   view._chrome():send("Runtime.evaluate", { expression = "document.body.style.background = '#3a7'" })
-  assert(vim.wait(1500, function() -- (sooner than the 3 s limit)
+  assert(vim.wait(10000, function()
     return #shown > 0
   end, 20), "drawn once the page has its model")
+  view._first_wait_ms = first_wait_ms
   local win = view.window()
   local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
   eq(
