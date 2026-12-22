@@ -19,9 +19,13 @@ local FRAME_INTERVAL_MS = 50 -- at most ~20 images per second
 -- Inline images (over SSH) are paced to about this many bytes per ms, so tmux
 -- and the link keep up instead of dropping data.
 local STREAM_BYTES_PER_MS = 1000
--- Inline images are sent once more when the picture has been still this long,
--- in case the last one was cut short on the way.
-local SETTLE_MS = 1500
+-- After the page loads, its first frames show it half-built (empty, then the
+-- diagram before it is fitted): the first picture waits for a frame drawn
+-- after the model arrived, then for the frames to pause this long, or at most
+-- FIRST_WAIT_MS in all. Over a slow link each frame sent takes long to
+-- arrive, and delays the ones after it.
+local FIRST_QUIET_MS = 200
+local FIRST_WAIT_MS = 3000
 -- In tmux: how soon after an image update to check that tmux did not drop it
 -- (it does when the terminal falls behind), and the longest wait between
 -- attempts while it keeps doing so.
@@ -82,7 +86,8 @@ local state = {
   drawn = 0, -- time of the last image update
   cost = 0, -- bytes written for the last image update
   timer = nil, ---@type uv.uv_timer_t?
-  settle = nil, ---@type uv.uv_timer_t?
+  filled = nil, ---@type string?  what the buffer holds: "<cols>x<rows>" placeholders or "blank ..."
+  first = nil, ---@type { model: boolean, timer: uv.uv_timer_t }?  first picture of a page, pending
   check = nil, ---@type uv.uv_timer_t?
   discarded = nil, ---@type integer?  bytes tmux had dropped when last checked
   check_ms = DISCARD_CHECK_MS,
@@ -134,6 +139,7 @@ end
 ---------------------------------------------------------------------------
 
 local draw, watch_discards, check_clients
+local ns = vim.api.nvim_create_namespace("lf.diagram.view")
 
 local function set_highlight()
   local hl = kitty.highlight(state.id)
@@ -175,6 +181,40 @@ function watch_discards()
   end)
 end
 
+--- Fill the window with the placeholder cells of the image, or (`blank`)
+--- with empty lines while there is no image yet. Each placeholder cell costs
+--- the terminal stream ~17 bytes (Neovim moves the cursor after each one, as
+--- its width is ambiguous): drawing them only once there is a picture, in the
+--- same redraw as the new image id, saves a full window of them over SSH.
+---@param blank? boolean
+local function fill(blank)
+  local g, buf = state.grid, state.buf
+  if not (g and buf and vim.api.nvim_buf_is_valid(buf)) then
+    return
+  end
+  local key = (blank and "blank " or "") .. g.cols .. "x" .. g.rows
+  if state.filled == key then
+    return
+  end
+  state.filled = key
+  local lines = {}
+  if blank then
+    for i = 1, g.rows do
+      lines[i] = ""
+    end
+  else
+    lines = kitty.placeholder_lines(g.rows, g.cols)
+  end
+  vim.bo[buf].modifiable = true
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+  vim.bo[buf].modifiable = false
+  vim.bo[buf].modified = false
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  if not blank then
+    vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_row = g.rows, hl_group = HL, hl_eol = false, priority = 10000 })
+  end
+end
+
 ---@param force? boolean send even if the terminal already has this frame
 function draw(force)
   -- (not while the window is in another tab page: TabEnter draws on return)
@@ -203,17 +243,8 @@ function draw(force)
     set_highlight()
     kitty.delete(old)
   end
+  fill()
   watch_discards()
-  if state.cost > 4096 and not force then
-    state.settle = state.settle or vim.uv.new_timer()
-    state.settle:start(
-      SETTLE_MS,
-      0,
-      vim.schedule_wrap(function()
-        draw(true)
-      end)
-    )
-  end
 end
 
 --- Send the picture again in full, under a new id: the terminal may not have
@@ -262,13 +293,57 @@ local function schedule_draw()
   end
 end
 
+--- Stop waiting for the first picture of the page; draw what there is.
+local function first_done()
+  local f = state.first
+  if not f then
+    return
+  end
+  state.first = nil
+  f.timer:stop()
+  f.timer:close()
+  schedule_draw()
+end
+
+--- Wait for the first picture of a page just loaded (see FIRST_QUIET_MS).
+local function first_wait()
+  if state.first then
+    first_done()
+  end
+  local f = { model = false, timer = assert(vim.uv.new_timer()) }
+  state.first = f
+  vim.defer_fn(function()
+    if state.first == f then
+      first_done()
+    end
+  end, FIRST_WAIT_MS)
+end
+
+local function new_frame(data)
+  state.frame = data
+  local f = state.first
+  if f then
+    if f.model then -- (a frame drawn since the model came: wait for a pause)
+      f.timer:start(FIRST_QUIET_MS, 0, vim.schedule_wrap(first_done))
+    end
+    return
+  end
+  schedule_draw()
+end
+
+--- The viewer in the page got a model (called by lf.diagram).
+function M.on_model()
+  if state.first then
+    state.first.model = true
+  end
+end
+
 --- Grab the current page immediately (screencast only sends frames on changes).
 local function snapshot()
   if state.chrome and state.ready then
     state.chrome:send("Page.captureScreenshot", { format = "png" }, function(_, res)
       if res and res.data then
-        state.frame = res.data
-        schedule_draw()
+        new_frame(res.data)
       end
     end)
   end
@@ -281,8 +356,7 @@ local function on_event(method, params)
     end
     -- frames of the half-loaded page (header, "Loading…") are not worth sending
     if state.ready then
-      state.frame = params.data
-      schedule_draw()
+      new_frame(params.data)
     end
   elseif method == "Page.loadEventFired" then
     -- Chrome aborts a load when network interfaces come and go (containers,
@@ -310,6 +384,7 @@ local function on_event(method, params)
       end
       state.load_retries = 0
       state.ready = true
+      first_wait()
       snapshot()
     end)
   end
@@ -328,8 +403,6 @@ local function cell_size()
   return c[1], c[2]
 end
 
-local ns = vim.api.nvim_create_namespace("lf.diagram.view")
-
 --- Fit the placeholders and the page to the window size.
 ---@param force? boolean
 local function layout(force)
@@ -343,14 +416,14 @@ local function layout(force)
     return
   end
   local cw, ch = cell_size()
+  if not g or g.cols ~= cols or g.rows ~= rows then
+    state.filled = nil
+  end
   state.grid = { cols = cols, rows = rows, width = cols * cw, height = rows * ch }
-  local buf = state.buf
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, kitty.placeholder_lines(rows, cols))
-  vim.bo[buf].modifiable = false
-  vim.bo[buf].modified = false
-  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  vim.api.nvim_buf_set_extmark(buf, ns, 0, 0, { end_row = rows, hl_group = HL, hl_eol = false, priority = 10000 })
+  draw() -- the old frame, scaled, until the page repaints
+  if not state.filled then
+    fill(true) -- (no picture yet)
+  end
   vim.api.nvim_win_call(state.win, function()
     vim.fn.winrestview({ topline = 1, leftcol = 0 })
   end)
@@ -361,7 +434,6 @@ local function layout(force)
       vim.defer_fn(snapshot, RESIZE_SNAPSHOT_MS)
     end)
   end
-  draw() -- the old frame, scaled, until the page repaints
 end
 
 local function float_config()
@@ -944,7 +1016,8 @@ function M.show(mode, url, cb)
   state.discarded = kitty.tmux_discarded()
   state.check_ms = DISCARD_CHECK_MS
   check_clients() -- (the terminals that will have the picture)
-  set_highlight()
+  -- (no set_highlight() yet: draw() sets it with the first picture, and
+  -- changing a highlight before makes Neovim redraw the whole screen)
   open_window(mode)
   setup_autocmds()
   if state.chrome and state.url == url then
@@ -978,8 +1051,8 @@ function M.hide()
   if state.timer then
     state.timer:stop()
   end
-  if state.settle then
-    state.settle:stop()
+  if state.first then
+    first_done() -- (nothing is drawn in a closed window)
   end
   if state.check then
     state.check:stop()
@@ -988,6 +1061,7 @@ function M.hide()
     kitty.delete(state.id)
   end
   state.sent = nil -- the terminal no longer has the image
+  state.filled = nil -- (nor are its placeholders on screen)
 end
 
 --- Close the window and the browser.

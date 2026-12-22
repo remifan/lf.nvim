@@ -352,6 +352,9 @@ function M.on_server_action(message)
         track_selection(v, message.action) -- code → diagram selects too
       end
       state.server:send(v.conn, text)
+      if v.embedded and root then
+        require("lf.diagram.view").on_model() -- (its first picture waits for this)
+      end
       if file and v.uri then
         if file ~= vim.uri_to_fname(v.uri) then
           v.stale = (v.stale or 0) + 1

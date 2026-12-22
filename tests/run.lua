@@ -1515,10 +1515,19 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   eq(vim.api.nvim_get_current_win(), code_win, "focus stays in the code window")
   -- Chrome's first start (new profile) can be slow on CI runners.
   vim.wait(60000, function()
-    return err ~= false and #events > 0 and #shown > 0
+    return err ~= false and #events > 0
   end, 50)
   assert(err ~= false, "browser did not start within 60 s")
   eq(err, nil, "browser started")
+  -- The first picture of a page waits for its model and a frame drawn after
+  -- it (the half-built page is not worth sending over a slow link).
+  vim.wait(500)
+  eq(#shown, 0, "no picture of the page before its model")
+  view.on_model()
+  view._chrome():send("Runtime.evaluate", { expression = "document.body.style.background = '#3a7'" })
+  assert(vim.wait(1500, function() -- (sooner than the 3 s limit)
+    return #shown > 0
+  end, 20), "drawn once the page has its model")
   local win = view.window()
   local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
   eq(
