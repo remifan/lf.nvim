@@ -58,7 +58,7 @@ local KEYS = {
   { "+ / -", "zoom in / out at the cursor" },
   { "H J K L", "pan" },
   { "=", "fit the diagram to the window" },
-  { "r", "reload the diagram" },
+  { "r", "reload the diagram (and send the picture again)" },
   { "h j k l", "float: dock it left/bottom/top/right (arrows move)" },
   { "m", "float: back to the middle" },
   { "<C-w>+ -", "taller / shorter (<C-w>< >: narrower / wider)" },
@@ -86,6 +86,7 @@ local state = {
   check = nil, ---@type uv.uv_timer_t?
   discarded = nil, ---@type integer?  bytes tmux had dropped when last checked
   check_ms = DISCARD_CHECK_MS,
+  clients = nil, ---@type table<string, true>?  tmux clients last seen
   pressed = nil, ---@type { count: integer, moved: boolean }?
   clicked_at = nil, ---@type integer?  time of the last mouse click (ns)
   double_at = nil, ---@type integer?  time of the last double-click (ns)
@@ -132,7 +133,7 @@ end
 -- Image
 ---------------------------------------------------------------------------
 
-local draw, watch_discards
+local draw, watch_discards, check_clients
 
 local function set_highlight()
   local hl = kitty.highlight(state.id)
@@ -155,6 +156,7 @@ function watch_discards()
     return
   end
   state.check:start(state.check_ms, 0, function()
+    check_clients()
     kitty.tmux_discarded(vim.schedule_wrap(function(bytes)
       if not (bytes and state.discarded) then
         return
@@ -212,6 +214,34 @@ function draw(force)
       end)
     )
   end
+end
+
+--- Send the picture again in full, under a new id: the terminal may not have
+--- it (a new terminal attached to tmux or to Neovim).
+local function resend()
+  kitty.forget()
+  state.sent = nil
+  draw(true)
+end
+
+--- In tmux: send the picture again if a terminal attached since the last look.
+--- A new terminal has none of the images, and tmux redraws only the text, so
+--- the view stays blank there until the picture is sent in full.
+function check_clients()
+  kitty.tmux_clients(vim.schedule_wrap(function(clients)
+    if not clients then
+      return
+    end
+    local known = state.clients
+    state.clients = clients
+    if known and valid_win() then
+      for pid in pairs(clients) do
+        if not known[pid] then
+          return resend()
+        end
+      end
+    end
+  end))
 end
 
 local function schedule_draw()
@@ -626,6 +656,7 @@ function M._set_keymaps(buf)
     page_action({ kind = "fit", elementIds = { "$root" }, animate = true, padding = 20 })
   end)
   map("r", function()
+    resend() -- (also what to do if the terminal lost the picture)
     page_action({ kind = "lf/refresh" })
   end)
   -- In the float, h j k l dock it to that side and m centres it (the arrow
@@ -751,6 +782,25 @@ local function setup_autocmds()
         vim.api.nvim_win_set_config(state.win, float_config())
       end
       layout(ev.event == "VimResized") -- the cell size may have changed too
+      if ev.event == "VimResized" then
+        check_clients() -- (attaching another terminal to tmux can resize)
+      end
+    end,
+  })
+  -- A terminal attached to tmux gains focus (with tmux's focus-events on).
+  vim.api.nvim_create_autocmd("FocusGained", {
+    group = augroup,
+    callback = function()
+      check_clients()
+    end,
+  })
+  -- A UI attached to Neovim (a new terminal, e.g. `nvim --remote-ui`).
+  vim.api.nvim_create_autocmd("UIEnter", {
+    group = augroup,
+    callback = function()
+      if on_this_tab() then
+        resend()
+      end
     end,
   })
   vim.api.nvim_create_autocmd("WinScrolled", {
@@ -885,6 +935,7 @@ function M.show(mode, url, cb)
       if mode == "float" then
         vim.api.nvim_set_current_win(state.win)
       end
+      resend() -- (in case the terminal lost it: opening again repaints)
       return cb()
     end
     M.hide() -- another display, or in another tab page: reopen here
@@ -892,6 +943,7 @@ function M.show(mode, url, cb)
   state.id = state.id or kitty.new_id()
   state.discarded = kitty.tmux_discarded()
   state.check_ms = DISCARD_CHECK_MS
+  check_clients() -- (the terminals that will have the picture)
   set_highlight()
   open_window(mode)
   setup_autocmds()

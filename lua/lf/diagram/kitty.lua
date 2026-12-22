@@ -192,6 +192,33 @@ function M.tmux_discarded(cb)
   return ok and parse(r) or nil
 end
 
+--- The tmux clients showing this pane, as a set of client process ids (nil
+--- outside tmux or if tmux does not answer). A new one is a terminal that
+--- has none of the images sent so far.
+---@param cb fun(clients: table<string, true>?)
+function M.tmux_clients(cb)
+  if not vim.env.TMUX then
+    return cb(nil)
+  end
+  local cmd = { "tmux", "list-clients", "-F", "#{client_pid}" }
+  if vim.env.TMUX_PANE then
+    vim.list_extend(cmd, { "-t", vim.env.TMUX_PANE }) -- (the session of this pane)
+  end
+  local ok = pcall(vim.system, cmd, { text = true }, function(r)
+    if r.code ~= 0 then
+      return cb(nil)
+    end
+    local set = {}
+    for pid in (r.stdout or ""):gmatch("%d+") do
+      set[pid] = true
+    end
+    cb(set)
+  end)
+  if not ok then
+    cb(nil)
+  end
+end
+
 --- Write raw escape sequences to the terminal(s) of the attached UIs.
 ---@param seqs string[]
 ---@return integer bytes
@@ -393,6 +420,13 @@ function M.show(id, png_b64, cols, rows)
   return send(seqs)
 end
 
+--- Forget what the terminal was sent: the next |M.show()| of each image is a
+--- full transmission (for a terminal that may not have the images, e.g. a new
+--- one attached to tmux).
+function M.forget()
+  images = {}
+end
+
 --- Remove frame files the terminal has not picked up.
 function M.cleanup()
   for _, path in ipairs(written) do
@@ -417,13 +451,26 @@ function M.highlight(id)
   return { fg = id, ctermfg = id % 256, nocombine = true }
 end
 
+--- A random integer in [lo, hi]. Not from math.random: Neovim does not seed
+--- it, so every instance would pick the same ids, and two of them showing
+--- images in one terminal (tmux windows, say) would replace and delete each
+--- other's.
+local function random(lo, hi)
+  local ok, bytes = pcall(vim.uv.random, 4)
+  if not ok or type(bytes) ~= "string" or #bytes ~= 4 then
+    return math.random(lo, hi)
+  end
+  local a, b, c, d = bytes:byte(1, 4)
+  return lo + (((a * 256 + b) * 256 + c) * 256 + d) % (hi - lo + 1)
+end
+
 --- A fresh image id: 24-bit with true colours, else 8-bit (the 256-colour index).
 ---@return integer
 function M.new_id()
   if vim.o.termguicolors then
-    return math.random(0x100, 0xFFFFFF)
+    return random(0x100, 0xFFFFFF)
   end
-  return math.random(16, 255)
+  return random(16, 255)
 end
 
 return M

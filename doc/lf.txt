@@ -293,7 +293,7 @@ cursor is the pointer, it hovers what it is on):
     + -         zoom in/out at the cursor
     H J K L     pan
     =           fit the diagram to the window
-    r           reload the diagram
+    r           reload the diagram (and send the picture again)
     h j k l     float: dock it to the left/bottom/top/right (see below);
                 the arrow keys move the cursor
     m           float: back to the middle
@@ -313,6 +313,11 @@ Images reach the terminal as temporary files when it runs on the same machine
 (`diagram.transfer = "auto"`; force with `"file"` or `"stream"`). In kitty a
 new picture replaces the old one only once it has fully arrived, so a slow
 link makes updates lag but never blank or flicker.
+
+A terminal that attaches to tmux later (after reconnecting, say) has none of
+the pictures: the view sends its picture again once that terminal gets the
+focus (tmux's `focus-events on`) or resizes it. If the view is still blank,
+|:LFDiagram| or `r` sends it again.
 
 The image is drawn through the colour of the window's text, so a floating
 window blended over it ('winblend') blacks out the cells beneath. For the same

@@ -1307,6 +1307,23 @@ test("kitty: placeholders and escape sequences", function()
   eq(kitty.highlight(0x123456), { fg = 0x123456, ctermfg = 0x56, nocombine = true })
 end)
 
+test("kitty: image ids differ between Neovim instances", function()
+  -- (math.random is not seeded: every instance would pick the same ids)
+  vim.fn.mkdir(tmp, "p")
+  local script = tmp .. "/new_id.lua"
+  vim.fn.writefile({
+    ("vim.opt.rtp:prepend(%q)"):format(root),
+    "vim.o.termguicolors = true",
+    "io.write(require('lf.diagram.kitty').new_id())",
+  }, script)
+  local function id()
+    return vim.system({ vim.v.progpath, "--clean", "--headless", "-l", script }, { text = true }):wait().stdout
+  end
+  local a, b = id(), id()
+  assert(tonumber(a) and tonumber(b), ("ids: %q %q"):format(a, b))
+  assert(a ~= b, "the same id twice: " .. a)
+end)
+
 test("kitty: frames swap without blanking; file transfer", function()
   -- a fresh module that sees kitty outside tmux, with a fake attached UI
   local env = {}
@@ -1588,6 +1605,37 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   assert(id ~= first, "a new transmission uses a new id")
   eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, id, "placeholders follow the new id")
   assert(vim.tbl_contains(deleted, first), "the old image is deleted")
+
+  -- A terminal attached since (a new tmux client, e.g. after reconnecting)
+  -- has none of the images: the picture is sent again in full, under a new
+  -- id. Running :LFDiagram again does the same (the way to repaint by hand).
+  local clients = { ["100"] = true }
+  real.tmux_clients, real.forget = kitty.tmux_clients, kitty.forget
+  kitty.tmux_clients = function(cb)
+    cb(vim.deepcopy(clients))
+  end
+  kitty.forget = function()
+    placed = {}
+  end
+  local function focus()
+    vim.api.nvim_exec_autocmds("FocusGained", {})
+    vim.wait(100) -- (the answer is handled on the main loop)
+  end
+  -- (frames of the page may still come meanwhile, under the same id)
+  focus()
+  id = shown[#shown].id
+  focus()
+  eq(shown[#shown].id, id, "the same terminals: no new transmission")
+  clients["200"] = true
+  focus()
+  assert(shown[#shown].id ~= id, "a new terminal: the picture is sent again, under a new id")
+  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, shown[#shown].id, "placeholders follow it")
+  clients["100"] = nil
+  id = shown[#shown].id
+  focus()
+  eq(shown[#shown].id, id, "a terminal leaving: no new transmission")
+  view.show("float", url)
+  assert(shown[#shown].id ~= id, ":LFDiagram again sends the picture again, under a new id")
 
   -- A jump target hidden under the float is scrolled to just above it.
   local fwin = view.window()
