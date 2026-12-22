@@ -1531,6 +1531,30 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
     return #shown > 0
   end, 20), "drawn once the page has its model")
   view._first_wait_ms = first_wait_ms
+  -- A later model (the language server was slow, or the file changed): its
+  -- frames are held until they pause, as the page shows it half-built.
+  vim.wait(1500) -- (frames already on their way)
+  local n = #shown
+  view.on_model()
+  local chrome = view._chrome()
+  for i = 1, 8 do
+    chrome:send("Runtime.evaluate", { expression = ("document.body.style.background = '#3a%d'"):format(i) })
+    vim.wait(50)
+  end
+  eq(#shown, n, "no picture while the page changes after a model")
+  assert(vim.wait(5000, function()
+    return #shown > n
+  end, 20), "drawn once the page settles")
+  -- ... or with no frame from Chrome at all
+  chrome:send("Page.stopScreencast")
+  vim.wait(1500)
+  n = #shown
+  chrome:send("Runtime.evaluate", { expression = "document.body.style.background = '#3a9'" })
+  view.on_model()
+  assert(vim.wait(5000, function()
+    return #shown > n
+  end, 20), "drawn after a model even when Chrome sends no frame")
+  chrome:send("Page.startScreencast", { format = "png" })
   local win = view.window()
   local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
   eq(

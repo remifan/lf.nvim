@@ -19,11 +19,11 @@ local FRAME_INTERVAL_MS = 50 -- at most ~20 images per second
 -- Inline images (over SSH) are paced to about this many bytes per ms, so tmux
 -- and the link keep up instead of dropping data.
 local STREAM_BYTES_PER_MS = 1000
--- After the page loads, its first frames show it half-built (empty, then the
--- diagram before it is fitted): the first picture waits for a frame drawn
--- after the model arrived, then for the frames to pause this long, or at most
--- FIRST_WAIT_MS in all. Over a slow link each frame sent takes long to
--- arrive, and delays the ones after it.
+-- A page being built shows it half-done (empty, then the diagram before it is
+-- fitted): after the page loads, and after each model, the frames are held
+-- until one drawn since the model is followed by a pause this long, or for
+-- FIRST_WAIT_MS at most (from the load, or from the model). Over a slow link
+-- each picture sent takes long to arrive, and delays the ones after it.
 local FIRST_QUIET_MS = 200
 local FIRST_WAIT_MS = 3000
 M._first_wait_ms = FIRST_WAIT_MS -- (tests)
@@ -37,6 +37,11 @@ local DISCARD_CHECK_MAX_MS = 5000
 local REVEAL_COLS = 20
 -- After a resize: when to grab the page at its new size.
 local RESIZE_SNAPSHOT_MS = 150
+-- Chrome does not always send a frame of the end result (the diagram fitted):
+-- this long after the frames of a model pause, the screencast starts again,
+-- which sends the page as it is (to the terminal only if it changed).
+local SETTLE_MS = 1000
+M._settle_ms = SETTLE_MS -- (tests)
 -- A load that fails shows Chrome's error page instead of the viewer; it is
 -- loaded again this many times, waiting a little longer each time.
 local LOAD_RETRIES = 5
@@ -297,9 +302,25 @@ end
 
 local snapshot
 
---- Stop waiting for the first picture of the page and draw it: the last
---- frame, or a fresh screenshot if none came since the model (Chrome does
---- not always send one).
+--- Have Chrome send the page again once its frames pause (see SETTLE_MS).
+local function settle()
+  state.settle = state.settle or assert(vim.uv.new_timer())
+  state.settle:start(
+    M._settle_ms,
+    0,
+    vim.schedule_wrap(function()
+      if valid_win() and state.chrome and state.ready then
+        -- (a new screencast starts with a frame of the page; a screenshot
+        -- is encoded differently, so the terminal would get it again)
+        state.chrome:send("Page.stopScreencast")
+        state.chrome:send("Page.startScreencast", { format = "png" })
+      end
+    end)
+  )
+end
+
+--- Stop holding the frames and draw the page: the last frame, or a fresh
+--- screenshot if none came since the model (Chrome does not always send one).
 local function first_done()
   local f = state.first
   if not f then
@@ -308,8 +329,11 @@ local function first_done()
   state.first = nil
   f.timer:stop()
   f.timer:close()
-  if f.model and not f.fresh then
-    return snapshot()
+  if f.model then
+    settle()
+    if not f.fresh then
+      return snapshot()
+    end
   end
   schedule_draw()
 end
@@ -322,13 +346,15 @@ local function first_quiet()
   end
 end
 
---- Wait for the first picture of a page just loaded (see FIRST_QUIET_MS).
-local function first_wait()
-  if state.first then
-    first_done()
+--- Hold the frames of a page being built (see FIRST_QUIET_MS).
+---@param model boolean the viewer has its model
+local function hold(model)
+  local old = state.first
+  if old then
+    old.timer:stop()
+    old.timer:close()
   end
-  -- (the model can come before the load event is handled here)
-  local f = { model = state.page_model, fresh = false, timer = assert(vim.uv.new_timer()) }
+  local f = { model = model, fresh = false, timer = assert(vim.uv.new_timer()) }
   state.first = f
   first_quiet()
   vim.defer_fn(function()
@@ -340,6 +366,9 @@ end
 
 local function new_frame(data)
   state.frame = data
+  if state.settle and state.settle:is_active() then
+    settle() -- (still changing: wait for the pause)
+  end
   local f = state.first
   if f then
     if f.model then -- (a frame drawn since the model came: wait for a pause)
@@ -351,13 +380,12 @@ local function new_frame(data)
   schedule_draw()
 end
 
---- The viewer in the page got a model (called by lf.diagram).
+--- The viewer in the page got a model (called by lf.diagram): a new page, or
+--- one that comes late (the language server was still starting), or a change.
 function M.on_model()
   state.page_model = true
-  local f = state.first
-  if f then
-    f.model, f.fresh = true, false
-    first_quiet()
+  if state.first or (state.ready and valid_win()) then
+    hold(true)
   end
 end
 
@@ -408,7 +436,7 @@ local function on_event(method, params)
       end
       state.load_retries = 0
       state.ready = true
-      first_wait()
+      hold(state.page_model) -- (the model can come before the load is handled here)
       snapshot()
     end)
   end
@@ -1075,6 +1103,9 @@ function M.hide()
   state.win = nil
   if state.timer then
     state.timer:stop()
+  end
+  if state.settle then
+    state.settle:stop()
   end
   if state.first then
     first_done() -- (nothing is drawn in a closed window)
