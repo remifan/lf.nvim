@@ -42,6 +42,11 @@ local RESIZE_SNAPSHOT_MS = 150
 -- which sends the page as it is (to the terminal only if it changed).
 local SETTLE_MS = 1000
 M._settle_ms = SETTLE_MS -- (tests)
+-- A closed view keeps its page, so that it opens again at once; but headless
+-- Chrome takes ~370 MB, in every Neovim that showed a diagram: it is stopped
+-- once the view has been closed this long (the next one starts it again).
+local IDLE_MS = 10 * 60 * 1000
+M._idle_ms = IDLE_MS -- (tests)
 -- A load that fails shows Chrome's error page instead of the viewer; it is
 -- loaded again this many times, waiting a little longer each time.
 local LOAD_RETRIES = 5
@@ -1065,6 +1070,9 @@ function M.show(mode, url, cb)
     end
     M.hide() -- another display, or in another tab page: reopen here
   end
+  if state.idle then
+    state.idle:stop()
+  end
   state.id = state.id or kitty.new_id()
   state.discarded = kitty.tmux_discarded()
   state.check_ms = DISCARD_CHECK_MS
@@ -1118,11 +1126,27 @@ function M.hide()
   end
   state.sent = nil -- the terminal no longer has the image
   state.filled = nil -- (nor are its placeholders on screen)
+  if state.chrome then
+    state.idle = state.idle or assert(vim.uv.new_timer())
+    state.idle:start(
+      M._idle_ms,
+      0,
+      vim.schedule_wrap(function()
+        if state.chrome and not valid_win() then
+          state.chrome:close()
+          state.chrome, state.ready, state.frame = nil, false, nil
+        end
+      end)
+    )
+  end
 end
 
 --- Close the window and the browser.
 function M.stop()
   M.hide()
+  if state.idle then
+    state.idle:stop()
+  end
   vim.api.nvim_clear_autocmds({ group = augroup })
   vim.on_key(nil, on_key_ns)
   if state.chrome then

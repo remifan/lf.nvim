@@ -81,7 +81,7 @@ Defaults:
         transfer = "auto",          -- images as "file" or "stream" (SSH)
         cell_size = nil,            -- { w, h } pixels, if not reported
         host = "127.0.0.1",
-        port = 8765,                -- 0 picks a free port
+        port = 8765,                -- or the next free one; 0: any
         no_browser = true,          -- print the URL instead of opening it
         auto_update = true,         -- follow the current LF buffer
         sync_cursor = false,        -- select the element under the cursor
@@ -231,6 +231,9 @@ to the URL (other users can see programs' arguments). Over SSH forward the
 port: >sh
     ssh -L 8765:127.0.0.1:8765 host
 <
+Each Neovim runs its own server. When the port is taken (another Neovim
+shows diagrams too), the next free one of the 9 after it is used, then any
+free port, and a message says which: forward 8765-8774 to cover several.
 Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
 `stdpath("log")/lf-diagram.log` (and the headless browser's output to
 `lf-chrome.log`).
@@ -274,7 +277,9 @@ A click that opens another file (the definition of an instance) leaves the
 diagram showing the same file, so a double-click still lands on it; the
 diagram follows the next LF file you switch to, or the current one with
 |:LFDiagram|. Hiding the window (`q`, |:LFDiagramToggle|) keeps the page
-loaded, so it reopens at once; |:LFDiagramClose| stops the browser.
+loaded, so it reopens at once; |:LFDiagramClose| stops the browser, and so
+does 10 minutes hidden (it takes ~370 MB, in each Neovim that showed a
+diagram): the next |:LFDiagram| starts it again, in about a second.
 
 Changes (expanding, collapsing, fitting) are not animated inside Neovim: each
 animation frame would be an image sent to the terminal, which looks choppy.

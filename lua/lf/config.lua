@@ -70,7 +70,8 @@ local defaults = {
     -- Terminal cell size in pixels when the terminal does not report it.
     cell_size = nil, ---@type [integer, integer]?
     host = "127.0.0.1",
-    -- 0 picks a free port.
+    -- Each Neovim has its own server: if the port is in use (another Neovim),
+    -- the next 9 are tried, then any free port. 0 picks any free port.
     port = 8765,
     -- Do not open a browser, only print the URL (handy over SSH).
     no_browser = true,

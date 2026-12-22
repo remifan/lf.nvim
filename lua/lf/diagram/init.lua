@@ -581,9 +581,13 @@ end
 -- Lifecycle
 ---------------------------------------------------------------------------
 
+-- Ports tried from diagram.port up, before any free port.
+local PORT_TRIES = 10
+
 ---@param root string
+---@param quiet? boolean  say nothing if the port is taken (the URL is not shown)
 ---@return boolean
-local function start_server(root)
+local function start_server(root, quiet)
   local host = config.diagram.host == "localhost" and "127.0.0.1" or config.diagram.host
   -- (versions before this kept the token in a file: not used any more)
   os.remove(vim.fs.joinpath(vim.fn.stdpath("state"), "lf-diagram-token"))
@@ -592,7 +596,7 @@ local function start_server(root)
     util.error("Cannot start the diagram server: no random source for its access token.")
     return false
   end
-  local server, err = require("lf.diagram.server").start({
+  local opts = {
     host = host,
     port = config.diagram.port,
     root = root,
@@ -611,7 +615,23 @@ local function start_server(root)
         client:notify("diagram/didClose", v.client_id)
       end
     end,
-  })
+  }
+  -- Each Neovim has its own server: the port taken (another Neovim has it),
+  -- the next ones are tried, then any free port. A small range of ports to
+  -- forward over SSH.
+  local ws = require("lf.diagram.server")
+  local base = config.diagram.port
+  local server, err
+  for i = 0, base == 0 and 0 or PORT_TRIES do
+    opts.port = (base == 0 or i == PORT_TRIES or base + i > 65535) and 0 or base + i
+    server, err = ws.start(opts)
+    if server or not tostring(err):find("EADDRINUSE", 1, true) then
+      break
+    end
+  end
+  if server and server.port ~= base and base ~= 0 and not quiet then
+    util.notify(("Diagram server: port %d is in use, using %d."):format(base, server.port))
+  end
   if not server then
     util.error(
       ("Cannot start the diagram server on %s:%d: %s\nSet `diagram.port = 0` to use any free port."):format(
@@ -733,7 +753,7 @@ function M.open(mode)
     return show()
   end
   require("lf.diagram.assets").ensure({}, function(root)
-    if root and (state.server or start_server(root)) then
+    if root and (state.server or start_server(root, where ~= "browser")) then
       show()
     end
   end)

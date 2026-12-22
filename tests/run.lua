@@ -918,6 +918,50 @@ test("diagram: viewer URLs for IPv6 hosts", function()
   assert(ok, err)
 end)
 
+test("diagram: the next free port when the configured one is taken", function()
+  local D = require("lf.diagram")
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, ensure = assets.ensure, notify = vim.notify }
+  lsp.require_client = function()
+    return { notify = function() end }
+  end
+  lsp.get_client = lsp.require_client
+  local dir = tmp .. "/viewer"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  local messages = {}
+  vim.notify = function(m)
+    messages[#messages + 1] = m
+  end
+  -- (another Neovim's diagram server)
+  local other = vim.uv.new_tcp()
+  assert(other:bind("127.0.0.1", 0))
+  assert(other:listen(1, function() end))
+  local taken = other:getsockname().port
+  local ok, err = pcall(function()
+    config.setup({ diagram = { port = taken, no_browser = true } })
+    open(fixtures .. "/Hello.lf")
+    D.open("browser")
+    local url = D.url()
+    local port = tonumber(url and url:match(":(%d+)/"))
+    assert(port and port > taken and port <= taken + 10, "served on one of the next ports: " .. tostring(url))
+    assert(
+      vim.iter(messages):any(function(m)
+        return m:find(("port %d is in use, using %d"):format(taken, port), 1, true) ~= nil
+      end),
+      "the browser user is told: " .. table.concat(messages, " | ")
+    )
+    D.close()
+  end)
+  other:close()
+  lsp.require_client, lsp.get_client, assets.ensure, vim.notify = saved.require_client, saved.get_client, saved.ensure, saved.notify
+  config.setup({})
+  assert(ok, err)
+end)
+
 test("diagram: the browser is opened with a one-time link, not the token", function()
   local D = require("lf.diagram")
   local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
@@ -1746,6 +1790,22 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   assert(view.is_visible() and view.is_current(), "moved to this tab page")
   assert(not vim.api.nvim_win_is_valid(fwin), "the window in the other tab page is closed")
   vim.cmd("tabclose")
+
+  -- Closed for long, the browser is stopped (it takes memory in every
+  -- Neovim that showed a diagram); opening again starts a new one.
+  local idle_ms = view._idle_ms
+  view._idle_ms = 200
+  view.hide()
+  assert(vim.wait(5000, function()
+    return not view.is_running()
+  end, 50), "browser stopped once the view was closed for long")
+  n = #shown
+  view.show("float", url)
+  assert(view.is_running(), "started again")
+  assert(vim.wait(20000, function()
+    return #shown > n
+  end, 50), "and the page is shown again")
+  view._idle_ms = idle_ms
   view.stop()
   assert(not view.is_visible(), "closed")
   vim.wait(5000, function()
