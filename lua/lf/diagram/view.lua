@@ -295,7 +295,11 @@ local function schedule_draw()
   end
 end
 
---- Stop waiting for the first picture of the page; draw what there is.
+local snapshot
+
+--- Stop waiting for the first picture of the page and draw it: the last
+--- frame, or a fresh screenshot if none came since the model (Chrome does
+--- not always send one).
 local function first_done()
   local f = state.first
   if not f then
@@ -304,7 +308,18 @@ local function first_done()
   state.first = nil
   f.timer:stop()
   f.timer:close()
+  if f.model and not f.fresh then
+    return snapshot()
+  end
   schedule_draw()
+end
+
+--- Once the model is there: draw when the frames pause.
+local function first_quiet()
+  local f = state.first
+  if f and f.model then
+    f.timer:start(FIRST_QUIET_MS, 0, vim.schedule_wrap(first_done))
+  end
 end
 
 --- Wait for the first picture of a page just loaded (see FIRST_QUIET_MS).
@@ -313,8 +328,9 @@ local function first_wait()
     first_done()
   end
   -- (the model can come before the load event is handled here)
-  local f = { model = state.page_model, timer = assert(vim.uv.new_timer()) }
+  local f = { model = state.page_model, fresh = false, timer = assert(vim.uv.new_timer()) }
   state.first = f
+  first_quiet()
   vim.defer_fn(function()
     if state.first == f then
       first_done()
@@ -327,7 +343,8 @@ local function new_frame(data)
   local f = state.first
   if f then
     if f.model then -- (a frame drawn since the model came: wait for a pause)
-      f.timer:start(FIRST_QUIET_MS, 0, vim.schedule_wrap(first_done))
+      f.fresh = true
+      first_quiet()
     end
     return
   end
@@ -337,13 +354,15 @@ end
 --- The viewer in the page got a model (called by lf.diagram).
 function M.on_model()
   state.page_model = true
-  if state.first then
-    state.first.model = true
+  local f = state.first
+  if f then
+    f.model, f.fresh = true, false
+    first_quiet()
   end
 end
 
 --- Grab the current page immediately (screencast only sends frames on changes).
-local function snapshot()
+function snapshot()
   if state.chrome and state.ready then
     state.chrome:send("Page.captureScreenshot", { format = "png" }, function(_, res)
       if res and res.data then
