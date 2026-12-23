@@ -40,7 +40,7 @@ def main(jar):
     uri = "file://" + path
     java = os.path.join(os.environ["JAVA_HOME"], "bin", "java") if os.environ.get("JAVA_HOME") else "java"
     proc = subprocess.Popen(
-        [java, "-Djava.awt.headless=true", "-jar", jar],
+        [java, "-Djava.awt.headless=true", "-jar", os.path.abspath(jar)],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,

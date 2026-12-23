@@ -12,7 +12,9 @@
 #          fields), and the extension's server as the main class
 set -euo pipefail
 
-lsp_jar=$1 lib_dir=$2 out_jar=$3
+abs() { case $1 in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+# (absolute: the script changes directory)
+lsp_jar=$(abs "$1") lib_dir=$(abs "$2") out_jar=$(abs "$3")
 here=$(cd "$(dirname "$0")" && pwd)
 bin=${JAVA_HOME:+$JAVA_HOME/bin/}
 
