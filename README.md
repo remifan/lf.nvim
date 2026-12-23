@@ -69,15 +69,16 @@ the port (`ssh -L 8765:127.0.0.1:8765 …`).
 With `:LFDiagram split` (or `float`) the diagram is drawn in a Neovim window
 with the kitty graphics protocol, mouse and keyboard included. The language
 server installed by `:LFLspInstall` draws it itself: no browser and no port, so
-each Neovim has its own, and it redraws as you edit. Clicks jump to the code, a
-double-click expands a reactor, the cursor in the code highlights its element,
-`o` changes the diagram options; the wheel, drag and `+` `-` zoom and pan. The
+each Neovim has its own, and it redraws as you edit (another server shows it in
+the browser instead). Clicks jump to the code, a double-click expands a reactor,
+`o` changes the diagram options, and with `:LFDiagramSync` on the cursor in the
+code highlights its element; the wheel, drag and `+` `-` zoom and pan. The
 float stays open when a click jumps to the code, and can be docked to a side
 (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l` dock it and `m`
 centres it. This needs kitty or Ghostty (tmux works with `allow-passthrough
 on`); see `:help lf-diagram-nvim`.
 
-![The diagram inside Neovim: click to jump to the code, double-click to expand, dock the float](assets/diagram-nvim.gif)
+![The diagram inside Neovim: double-click to expand, click to jump to the code, the options, docking the float, and the code cursor highlighting its element](assets/diagram-nvim.gif)
 
 ## Development
 
