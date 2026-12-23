@@ -470,9 +470,10 @@ end
 --- refresh at the same moment makes the server's replies interleave (the
 --- model can be lost, or replaced by one without layout).
 ---@param client vim.lsp.Client
-function M.on_lsp_attach(client)
+---@param bufnr? integer  the buffer it attached to
+function M.on_lsp_attach(client, bufnr)
   if package.loaded["lf.diagram.view"] then
-    require("lf.diagram.view").on_lsp_attach(client)
+    require("lf.diagram.view").on_lsp_attach(client, bufnr)
   end
   if state.server and client.id ~= state.lsp_client_id then
     state.lsp_client_id = client.id
@@ -671,19 +672,21 @@ local function display(mode)
   return mode
 end
 
---- Whether the language server draws diagrams (lf.nvim's jar); says why not.
+--- Whether the language server draws diagrams (lf.nvim's jar): `cb(true)`,
+--- else says why not and `cb(false)`.
 ---@param client vim.lsp.Client
----@param cb fun()  called if it does
+---@param cb fun(yes: boolean)
 local function if_drawing(client, cb)
   require("lf.diagram.render").supported(client, function(yes)
-    if yes then
-      return cb()
+    if not yes then
+      local custom = require("lf.lsp").find_jar() ~= require("lf.lsp_install").installed()
+      util.warn(
+        "This language server does not draw diagrams in Neovim"
+          .. (custom and " (only lf.nvim's jar does)" or " (update it with :LFLspInstall)")
+          .. ": showing it in the browser."
+      )
     end
-    local custom = require("lf.lsp").find_jar() ~= require("lf.lsp_install").installed()
-    util.error(
-      "This language server does not draw diagrams in Neovim"
-        .. (custom and " (only lf.nvim's jar does): use :LFDiagram browser." or ": update it with :LFLspInstall.")
-    )
+    cb(yes)
   end)
 end
 
@@ -712,7 +715,11 @@ function M.open(mode)
   end
   state.last_display = where
   if where ~= "browser" then
-    return if_drawing(client, function()
+    return if_drawing(client, function(yes)
+      if not yes then
+        state.last_display = "browser" -- (until :LFDiagram split/float)
+        return open_browser(client, bufnr, from_code)
+      end
       if not vim.api.nvim_buf_is_valid(bufnr) then
         return
       end
@@ -831,7 +838,7 @@ function M.set_sync(on)
   util.notify("Text selects diagram: " .. (on and "on" or "off"))
 end
 
---- Show/hide the diagram: the window in Neovim (the page stays loaded), or the
+--- Show/hide the diagram: the window in Neovim (it keeps its zoom), or the
 --- whole viewer for the browser.
 function M.toggle()
   local view = require("lf.diagram.view")

@@ -250,7 +250,7 @@ names, parameters, layout, ...) to change one.
 
 Requirements:
   - lf.nvim's language server jar (|:LFLspInstall|): jars from elsewhere
-    don't draw diagrams (use the browser with those)
+    don't draw diagrams
   - a terminal supporting kitty graphics with Unicode placeholders: kitty
     0.28+ or Ghostty, and 'termguicolors' (recommended)
   - inside tmux: passthrough and true colour for the outer terminal: >tmux
@@ -286,7 +286,9 @@ frame would be an image sent to the terminal.
 
 `<leader>ld` (|:LFDiagram|) in the code brings the diagram back where it was
 last shown, on the current file, with the element under the cursor selected
-and zoomed to; in the diagram the same key hides it.
+(in the browser also zoomed to; in Neovim moved into view if it is outside);
+in the diagram the same key hides it. Each file's diagram is drawn by the
+language server of its project.
 
 Mouse: click, double-click, drag (pan) and wheel (zoom) work as in the
 browser, also when another window has the focus. Keys in the window (the
@@ -295,7 +297,8 @@ cursor is the pointer):
     <CR>        click the element under the cursor
     za          expand/collapse the reactor under the cursor
     o           diagram options (a menu, with |vim.ui.select()|)
-    <Tab>       move to the next reactor (<S-Tab>: previous)
+    <Tab>       move to the next element in the window: reactor,
+                reaction, timer, ... (<S-Tab>: previous)
     + -         zoom in/out at the cursor
     H J K L     pan
     =           fit the diagram to the window

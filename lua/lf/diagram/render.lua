@@ -14,6 +14,26 @@ local VERSION = 2
 local START_WAIT_MS = 120000
 
 local known = {} ---@type table<integer, boolean>  client id → can draw
+-- The server cancels pending reads when a document changes (each edit):
+-- such a request is sent again, this many times at most.
+local RETRIES = 3
+local CANCELLED = -32800 -- LSP RequestCancelled
+
+--- Send a request; `cb(err, result)`, err a string. Sent again when the
+--- server cancelled it.
+---@param cb fun(err?: string, result?: any)
+local function request(client, method, params, cb, tries)
+  tries = tries or 0
+  local sent = client:request(method, params, function(err, r)
+    if err and err.code == CANCELLED and tries < RETRIES and not client:is_stopped() then
+      return request(client, method, params, cb, tries + 1)
+    end
+    cb(err and (err.message or "error") or nil, r)
+  end, 0)
+  if not sent then
+    cb("the language server is not running")
+  end
+end
 
 --- Call `cb` once the client is initialized (false if it stops first).
 ---@param client vim.lsp.Client
@@ -85,18 +105,15 @@ end
 ---@param params lf.RenderParams
 ---@param cb fun(err?: string, r?: lf.Rendered)
 function M.render(client, params, cb)
-  local sent = client:request("lfnvim/render", params, function(err, r)
+  request(client, "lfnvim/render", params, function(err, r)
     if err or type(r) ~= "table" then
-      return cb(err and err.message or "no answer")
+      return cb(err or "no answer")
     end
     if r.error and r.error ~= vim.NIL then
       return cb(r.error)
     end
     cb(nil, r)
-  end, 0)
-  if not sent then
-    cb("the language server is not running")
-  end
+  end)
 end
 
 ---@class lf.Located
@@ -113,24 +130,19 @@ end
 ---@param y number
 ---@param cb fun(r?: lf.Located)
 function M.locate(client, uri, x, y, cb)
-  local sent = client:request("lfnvim/locate", { uri = uri, x = x, y = y }, function(err, r)
+  request(client, "lfnvim/locate", { uri = uri, x = x, y = y }, function(err, r)
     cb((not err and type(r) == "table" and type(r.uri) == "string") and r or nil)
-  end, 0)
-  if not sent then
-    cb(nil)
-  end
+  end)
 end
 
 --- Expand or collapse the reactor at a pixel of the last picture; `cb(true)`
---- if done (draw again to see it).
+--- if done (draw again to see it). (Sending it again is harmless: the
+--- server goes by the reactor's state in the last picture.)
 ---@param cb fun(done: boolean)
 function M.toggle(client, uri, x, y, cb)
-  local sent = client:request("lfnvim/toggle", { uri = uri, x = x, y = y }, function(err, r)
+  request(client, "lfnvim/toggle", { uri = uri, x = x, y = y }, function(err, r)
     cb(not err and type(r) == "table" and r.done == true)
-  end, 0)
-  if not sent then
-    cb(false)
-  end
+  end)
 end
 
 ---@class lf.DiagramElement
@@ -138,15 +150,12 @@ end
 ---@field key string
 ---@field name? string
 
---- The reactors in the last picture of a document.
+--- The nodes (reactors, reactions, ...) in the last picture of a document.
 ---@param cb fun(elements: lf.DiagramElement[])
 function M.elements(client, uri, cb)
-  local sent = client:request("lfnvim/elements", { uri = uri, x = 0, y = 0 }, function(err, r)
+  request(client, "lfnvim/elements", { uri = uri, x = 0, y = 0 }, function(err, r)
     cb((not err and type(r) == "table") and r or {})
-  end, 0)
-  if not sent then
-    cb({})
-  end
+  end)
 end
 
 ---@class lf.DiagramOption
@@ -163,27 +172,17 @@ end
 --- The diagram's synthesis options (once a diagram was drawn).
 ---@param cb fun(options: lf.DiagramOption[])
 function M.options(client, cb)
-  local sent = client:request("lfnvim/options", nil, function(err, r)
+  request(client, "lfnvim/options", nil, function(err, r)
     cb((not err and type(r) == "table") and r or {})
-  end, 0)
-  if not sent then
-    cb({})
-  end
+  end)
 end
 
 --- Set a synthesis option (draw again to see it).
 ---@param cb fun(ok: boolean)
 function M.set_option(client, id, value, cb)
-  local sent = client:request("lfnvim/setOption", { id = id, value = value }, function(err, r)
+  request(client, "lfnvim/setOption", { id = id, value = value }, function(err, r)
     cb(not err and r == true)
-  end, 0)
-  if not sent then
-    cb(false)
-  end
-end
-
-function M._forget(client_id)
-  known[client_id] = nil
+  end)
 end
 
 return M

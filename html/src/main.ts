@@ -44,21 +44,8 @@ function localStorageBackend() {
     };
 }
 
-/** Settings injected by lf.nvim when the page is drawn inside Neovim. */
-interface EmbeddedSettings {
-    animate?: boolean;
-}
-
 function main(): void {
     const container = createKlighdDiagramContainer('diagram-container');
-
-    // Inside Neovim every animation frame is an image sent to the terminal,
-    // which looks choppy: go (almost) straight to the end state instead.
-    // (1 ms, not 0: Sprotty divides by the duration.)
-    const embedded = (window as { lfNvim?: EmbeddedSettings }).lfNvim;
-    if (embedded && embedded.animate === false) {
-        container.rebind(TYPES.CommandStackOptions).toConstantValue({ defaultDuration: 1, undoHistoryLimit: 50 });
-    }
 
     const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
     let dispatcher: ReturnType<typeof getActionDispatcher> | undefined;

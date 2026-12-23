@@ -36,8 +36,8 @@ local KEYS = {
   { "<CR>", "select the element under the cursor, jump to its code" },
   { "za", "expand/collapse the reactor under the cursor" },
   { "o", "diagram options" },
-  { "<Tab>", "next reactor" },
-  { "<S-Tab>", "previous reactor" },
+  { "<Tab>", "next element" },
+  { "<S-Tab>", "previous element" },
   { "+ / -", "zoom in / out at the cursor" },
   { "H J K L", "pan" },
   { "=", "fit the diagram to the window" },
@@ -64,6 +64,7 @@ local KEYS = {
 ---@field select? string  the highlighted element (its key)
 ---@field select_at? { uri: string, line: integer, character: integer }  highlight what shows this code
 ---@field reveal? boolean  bring the highlighted element into view
+---@field stale? boolean  changed while the window was in another tab page
 
 local state = {
   diagram = nil, ---@type lf.ViewDiagram?
@@ -312,7 +313,7 @@ function redraw()
   if not client then
     return
   end
-  d.busy, d.again = true, false
+  d.busy, d.again, d.stale = true, false, false
   local params = { uri = d.uri, width = g.width, height = g.height }
   if not d.fit and d.zoom then
     params.zoom, params.cx, params.cy = d.zoom, d.cx, d.cy
@@ -343,14 +344,15 @@ function request_picture(d, client, params)
         d.zoom, d.cx, d.cy = r.zoom, r.cx, r.cy
       end
       d.shown = { width = r.width, height = r.height }
-      local selected = r.selected ~= vim.NIL and r.selected or nil
-      if params.selectAt == nil or d.select_at == params.selectAt then
-        d.select, d.select_at = selected, nil
+      -- (a selection asked for since, by a click or the code cursor, wins)
+      local current = d.select == params.select and d.select_at == params.selectAt
+      if current then
+        d.select, d.select_at = r.selected ~= vim.NIL and r.selected or nil, nil
       end
       local box = r.selectedBox ~= vim.NIL and r.selectedBox or nil
       local outside = box
         and (box[1] < 0 or box[2] < 0 or box[1] + box[3] > r.width or box[2] + box[4] > r.height)
-      if d.reveal and params.selectAt and not d.select_at then
+      if current and d.reveal and params.selectAt then
         d.reveal = nil
         -- (fitted, the whole diagram shows; else move to the element if it is not in view)
         if outside and not d.fit then
@@ -400,7 +402,7 @@ local function zoom_at(row, col, factor)
   end
   local px, py, x, y = diagram_point(row, col)
   local z = math.max(ZOOM_MIN, math.min(ZOOM_MAX, d.zoom * factor))
-  d.fit, d.zoom = false, z
+  d.fit, d.zoom, d.reveal = false, z, nil
   d.cx, d.cy = px - (x - g.width / 2) / z, py - (y - g.height / 2) / z
   redraw()
 end
@@ -411,7 +413,7 @@ local function pan(fx, fy)
   if not (d and d.zoom and g) then
     return
   end
-  d.fit = false
+  d.fit, d.reveal = false, nil
   d.cx, d.cy = d.cx + fx * g.width / 4 / d.zoom, d.cy + fy * g.height / 4 / d.zoom
   redraw()
 end
@@ -435,7 +437,9 @@ local function click_at(row, col)
       if state.diagram ~= d then
         return
       end
-      if (r and r.key) ~= d.select then
+      -- (what was clicked stays where it is: no reveal of the code cursor's)
+      d.reveal = nil
+      if (r and r.key) ~= d.select or d.select_at then
         d.select, d.select_at = r and r.key or nil, nil
         redraw()
       end
@@ -733,7 +737,7 @@ local function drag(row, col)
   local d = state.diagram
   if d and d.drag then
     local x, y = to_page(row, col)
-    d.fit = false
+    d.fit, d.reveal = false, nil
     d.cx, d.cy = d.drag.cx - (x - d.drag.x) / d.zoom, d.drag.cy - (y - d.drag.y) / d.zoom
     redraw()
   end
@@ -744,7 +748,7 @@ local function click(row, col)
   release(row, col)
 end
 
---- Move the cursor to the next/previous reactor.
+--- Move the cursor to the next/previous node shown (reactor, reaction, ...).
 ---@param dir 1|-1
 local function cycle(dir)
   reactor_rects(function(rects)
@@ -756,10 +760,10 @@ local function cycle(dir)
     for _, r in ipairs(rects) do
       -- top-left area of the node: its title, outside nested children
       local x, y = r[1] + math.min(r[3] / 2, 40), r[2] + math.min(r[4] / 2, 12)
-      local row = math.max(0, math.min(g.rows - 1, math.floor(y * g.rows / g.height)))
-      local col = math.max(0, math.min(g.cols - 1, math.floor(x * g.cols / g.width)))
+      local row, col = math.floor(y * g.rows / g.height), math.floor(x * g.cols / g.width)
       local key = row * 100000 + col
-      if not seen[key] then
+      -- (only what is in the window)
+      if row >= 0 and col >= 0 and row < g.rows and col < g.cols and not seen[key] then
         seen[key] = true
         cells[#cells + 1] = { row, col, key }
       end
@@ -1021,9 +1025,12 @@ local function setup_autocmds()
         and data
         and data.client_id == d.client_id
         and (data.method == "textDocument/didChange" or data.method == "textDocument/didSave")
-        and on_this_tab()
       then
-        redraw_later()
+        if on_this_tab() then
+          redraw_later()
+        elseif valid_win() then
+          d.stale = true -- (drawn on returning to its tab page)
+        end
       end
     end,
   })
@@ -1033,6 +1040,11 @@ local function setup_autocmds()
     callback = function()
       if on_this_tab() then
         draw(true) -- a picture that came while away; the screen was redrawn
+        local d = state.diagram
+        if d and d.stale then
+          d.stale = false
+          redraw()
+        end
       end
     end,
   })
@@ -1118,12 +1130,41 @@ function M.show(mode, client_id, uri, select_at, cb)
   cb()
 end
 
+--- Draw with `client` from now on, if it draws diagrams.
+---@param d lf.ViewDiagram
+---@param client vim.lsp.Client
+local function use_client(d, client)
+  require("lf.diagram.render").supported(client, function(yes)
+    if state.diagram ~= d or d.client_id == client.id then
+      return
+    end
+    if yes then
+      d.client_id, d.busy, d.again = client.id, false, false
+      return redraw()
+    end
+    M.stop()
+    util.warn("This language server does not draw diagrams (only lf.nvim's jar does: :LFLspInstall).")
+  end)
+end
+
+--- The language server of a file's buffer (each project has its own).
+---@param uri string
+---@return vim.lsp.Client?
+local function client_of(uri)
+  local buf = vim.fn.bufnr(vim.uri_to_fname(uri))
+  return buf > 0 and vim.lsp.get_clients({ bufnr = buf, name = require("lf.lsp").NAME })[1] or nil
+end
+
 --- Show the diagram of another file (it follows the current LF buffer).
 ---@param uri string
 function M.set_uri(uri)
   local d = state.diagram
   if d and d.uri ~= uri then
-    d.uri, d.fit, d.error, d.select, d.select_at = uri, true, nil, nil, nil
+    d.uri, d.fit, d.error, d.select, d.select_at, d.reveal = uri, true, nil, nil, nil, nil
+    local client = client_of(uri)
+    if client and client.id ~= d.client_id then
+      return use_client(d, client) -- (a file of another project)
+    end
     redraw()
   end
 end
@@ -1140,24 +1181,17 @@ function M.select_at(uri, pos)
   end
 end
 
---- A language server attached (e.g. after :LFRestart): draw with it.
+--- A language server attached to a buffer (e.g. after :LFRestart): draw
+--- with it if the buffer is the file shown (a server attaching to another
+--- project's file is that project's).
 ---@param client vim.lsp.Client
-function M.on_lsp_attach(client)
+---@param bufnr? integer
+function M.on_lsp_attach(client, bufnr)
   local d = state.diagram
-  if not d or d.client_id == client.id then
+  if not d or d.client_id == client.id or (bufnr and vim.uri_from_bufnr(bufnr) ~= d.uri) then
     return
   end
-  require("lf.diagram.render").supported(client, function(yes)
-    if state.diagram ~= d then
-      return
-    end
-    if yes then
-      d.client_id, d.busy, d.again = client.id, false, false
-      return redraw()
-    end
-    M.stop()
-    util.warn("This language server does not draw diagrams (only lf.nvim's jar does: :LFLspInstall).")
-  end)
+  use_client(d, client)
 end
 
 --- Close the window, keeping what it showed for the next :LFDiagram.

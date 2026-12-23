@@ -40,6 +40,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -219,7 +220,23 @@ public class NvimRenderExtension implements ILanguageServerExtension {
     List<Item> items;
   }
 
-  private final Map<String, Shown> shown = new ConcurrentHashMap<>();
+  /** Drawings of this many documents are kept (the last ones drawn), for clicks on them. */
+  private static final int MAX_SHOWN = 8;
+
+  private final Map<String, Shown> shown =
+      Collections.synchronizedMap(
+          new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, Shown> eldest) {
+              return size() > MAX_SHOWN;
+            }
+          });
+
+  /**
+   * Held while LF's synthesis runs and while its memorized expansion states change: they are a
+   * plain WeakHashMap (whose reads change it too).
+   */
+  private static final Object EXPANSION_LOCK = new Object();
 
   /** Synthesis options seen (by id) and the values set. */
   private final Map<String, SynthesisOption> options = new ConcurrentHashMap<>();
@@ -293,9 +310,12 @@ public class NvimRenderExtension implements ILanguageServerExtension {
           SynthesisOption o = options.get(id);
           if (o != null) values.put(o, value);
         });
-    ViewContext vc =
-        LightDiagramServices.translateModel2(
-            model, null, new KlighdSynthesisProperties().configureSynthesisOptionValues(values));
+    ViewContext vc;
+    synchronized (EXPANSION_LOCK) {
+      vc =
+          LightDiagramServices.translateModel2(
+              model, null, new KlighdSynthesisProperties().configureSynthesisOptionValues(values));
+    }
     if (vc == null) {
       r.error = "no diagram for " + p.uri;
       return;
@@ -331,23 +351,27 @@ public class NvimRenderExtension implements ILanguageServerExtension {
 
     BufferedImage image = new BufferedImage(p.width, p.height, BufferedImage.TYPE_INT_RGB);
     Graphics2D g = image.createGraphics();
-    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-    g.setRenderingHint(
-        RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
-    g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
-    g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
-    g.setRenderingHint(
-        RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
-    g.setColor(Color.WHITE);
-    g.fillRect(0, 0, p.width, p.height);
-    // (a copy: drawing changes the transform it is given)
-    painter.paint(
-        vc,
-        camera,
-        bounds,
-        new ImageGraphics(g),
-        new AffineTransform(toImage),
-        new Dimension(p.width, p.height));
+    try {
+      g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+      g.setRenderingHint(
+          RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_ON);
+      g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
+      g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+      g.setRenderingHint(
+          RenderingHints.KEY_FRACTIONALMETRICS, RenderingHints.VALUE_FRACTIONALMETRICS_ON);
+      g.setColor(Color.WHITE);
+      g.fillRect(0, 0, p.width, p.height);
+      // (a copy: drawing changes the transform it is given)
+      painter.paint(
+          vc,
+          camera,
+          bounds,
+          new ImageGraphics(g),
+          new AffineTransform(toImage),
+          new Dimension(p.width, p.height));
+    } finally {
+      g.dispose();
+    }
 
     Shown s = new Shown();
     s.viewContext = vc;
@@ -355,16 +379,18 @@ public class NvimRenderExtension implements ILanguageServerExtension {
     s.toImage = toImage;
     s.items = items(vc, camera);
 
-    g.dispose();
-
     List<Item> selected = selection(s, p);
     if (!selected.isEmpty()) {
       r.selected = selected.get(0).key;
       // (a new context: drawing the diagram leaves its transform and clip in the old one)
       Graphics2D h = image.createGraphics();
-      h.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-      Rectangle2D box = highlight(h, s, selected, zoom);
-      h.dispose();
+      Rectangle2D box;
+      try {
+        h.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        box = highlight(h, s, selected, zoom);
+      } finally {
+        h.dispose();
+      }
       if (box != null) {
         r.selectedBox = new double[] {box.getX(), box.getY(), box.getWidth(), box.getHeight()};
       }
@@ -686,13 +712,13 @@ public class NvimRenderExtension implements ILanguageServerExtension {
     Field f = MemorizingExpandCollapseAction.class.getDeclaredField("EXPANSION_STATES");
     f.setAccessible(true);
     Map<Object, Boolean> states = (Map<Object, Boolean>) f.get(null);
-    // Keep one key object per instance referenced: the map holds its keys weakly.
-    String key = uniqueId;
-    for (String k : expansionKeys) {
-      if (k.equals(uniqueId)) key = k;
-    }
-    expansionKeys.add(key);
-    synchronized (states) {
+    synchronized (EXPANSION_LOCK) {
+      // Keep one key object per instance referenced: the map holds its keys weakly.
+      String key = uniqueId;
+      for (String k : expansionKeys) {
+        if (k.equals(uniqueId)) key = k;
+      }
+      expansionKeys.add(key);
       // (put keeps the key object of an equal entry: replace the entry)
       states.remove(key);
       states.put(key, expanded);
@@ -710,12 +736,15 @@ public class NvimRenderExtension implements ILanguageServerExtension {
             cancel -> {
               List<Option> out = new ArrayList<>();
               Set<String> seen = new HashSet<>();
-              for (Shown s : shown.values()) {
-                for (SynthesisOption o : s.viewContext.getDisplayedSynthesisOptions()) {
-                  if (o.getId() == null || !seen.add(o.getId())) continue;
-                  out.add(describe(o, s.viewContext));
-                }
-                break; // (the same options for every LF diagram)
+              // (the same options for every LF diagram: those of any drawing)
+              Shown s;
+              synchronized (shown) {
+                s = shown.isEmpty() ? null : shown.values().iterator().next();
+              }
+              if (s == null) return out;
+              for (SynthesisOption o : s.viewContext.getDisplayedSynthesisOptions()) {
+                if (o.getId() == null || !seen.add(o.getId())) continue;
+                out.add(describe(o, s.viewContext));
               }
               return out;
             });

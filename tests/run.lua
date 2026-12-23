@@ -1704,8 +1704,16 @@ test("view: the window: image cells, terminals, float placement, tab pages", fun
     assert(not view.is_visible(), "not visible from another tab page")
     vim.wait(500)
     eq(#shown, n, "nothing drawn for a window in another tab page")
+    local asked = pictures
+    vim.api.nvim_exec_autocmds("LspNotify", { data = { client_id = fake.id, method = "textDocument/didChange" } })
+    vim.wait(300)
+    eq(pictures, asked, "nor asked for, after a change")
     vim.api.nvim_set_current_tabpage(tab1)
     drawn(n, "drawn on returning to its tab page")
+    assert(vim.wait(2000, function()
+      return pictures > asked
+    end, 10), "and drawn again for the change")
+    vim.wait(300)
     delay = 0
     vim.cmd("tabnext")
     show("float")
@@ -1749,6 +1757,7 @@ test("view: a diagram drawn by the language server", function()
 
   local target = vim.uri_from_fname(fixtures .. "/Hello.lf")
   local calls, delay, fail, picture = {}, 0, nil, 0
+  local slow, cancel = nil, 0 -- render delay; renders to answer "cancelled"
   local function of(method)
     return vim.tbl_filter(function(c)
       return c.method == method
@@ -1763,11 +1772,14 @@ test("view: a diagram drawn by the language server", function()
       return false
     end,
     notify = function() end,
-    request = function(_, method, params, cb)
-      calls[#calls + 1] = { method = method, params = vim.deepcopy(params) }
+    request = function(self, method, params, cb)
+      calls[#calls + 1] = { method = method, params = vim.deepcopy(params), client = self.id }
       local res, err
       if method == "lfnvim/version" then
         res = 2
+      elseif method == "lfnvim/render" and cancel > 0 then
+        cancel = cancel - 1
+        err = { code = -32800, message = "The request has been cancelled." }
       elseif method == "lfnvim/render" then
         picture = picture + 1
         local selected = params.select or (params.selectAt and "KNode:sel:" .. params.selectAt.line) or nil
@@ -1809,16 +1821,18 @@ test("view: a diagram drawn by the language server", function()
       end
       vim.defer_fn(function()
         cb(err, res)
-      end, delay)
+      end, (slow and method == "lfnvim/render") and slow or delay)
       return true, #calls
     end,
   }
+  -- the server of another project
+  local other = setmetatable({ id = 4244 }, { __index = fake })
   lsp.require_client = function()
     return fake
   end
   lsp.get_client = lsp.require_client
   vim.lsp.get_client_by_id = function(id)
-    return id == fake.id and fake or saved.by_id(id)
+    return (id == fake.id and fake) or (id == other.id and other) or saved.by_id(id)
   end
   config.setup({ diagram = { port = 0 } })
   local ok, e = pcall(function()
@@ -1913,6 +1927,27 @@ test("view: a diagram drawn by the language server", function()
     eq(menu, { "[ ] Appearance › Reaction Names", "    Reactor Parameters: None" })
     eq(of("lfnvim/setOption")[1].params, { id = "K1", value = true })
 
+    -- A click while a picture is being drawn: the click's selection wins
+    vim.wait(300) -- (pictures still being drawn)
+    view.select_at(target, { line = 3, character = 0 })
+    assert(vim.wait(2000, function()
+      return of("lfnvim/render")[#of("lfnvim/render")].params.selectAt ~= nil
+    end, 10))
+    vim.wait(100)
+    slow = 200
+    vim.api.nvim_feedkeys("=", "x", false) -- (drawn with select = "KNode:sel:3")
+    vim.wait(20)
+    eq(of("lfnvim/render")[#of("lfnvim/render")].params.select, "KNode:sel:3")
+    n0 = #of("lfnvim/render")
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+    vim.api.nvim_set_current_win(win)
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/render") > n0
+    end, 10), "drawn again after the click")
+    eq(of("lfnvim/render")[#of("lfnvim/render")].params.select, "KNode:sink", "with what was clicked")
+    vim.wait(300)
+    slow = nil
+
     -- With code → diagram on, moving the cursor in the code highlights what is there
     D.set_sync(true)
     D.close() -- (a view opened with it on follows the cursor from the start)
@@ -1959,6 +1994,17 @@ test("view: a diagram drawn by the language server", function()
     eq(#shown, n, "the last picture stays")
     fail = nil
 
+    -- A picture cancelled by the server (a document changed) is asked again
+    n = #of("lfnvim/render")
+    cancel = 2
+    messages = {}
+    vim.api.nvim_feedkeys("=", "x", false)
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/render") == n + 3
+    end, 10), "asked again")
+    vim.wait(50)
+    eq({ cancel, #messages, view.info().error }, { 0, 0, nil }, "and drawn, with no message")
+
     -- Another file: the diagram follows
     vim.api.nvim_set_current_win(code_win)
     open(fixtures .. "/lib/Lib.lf")
@@ -1966,6 +2012,18 @@ test("view: a diagram drawn by the language server", function()
     assert(vim.wait(2000, function()
       return of("lfnvim/render")[#of("lfnvim/render")].params.uri == lib
     end, 10), "follows the current file")
+
+    -- Another project's server attaching to its own file is not the shown file's
+    vim.wait(100)
+    n = #of("lfnvim/render")
+    D.on_lsp_attach(other, vim.fn.bufnr(fixtures .. "/Hello.lf"))
+    vim.wait(200)
+    eq(#of("lfnvim/render"), n, "not drawn by it")
+    D.on_lsp_attach(other, vim.fn.bufnr(fixtures .. "/lib/Lib.lf"))
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/render") > n
+    end, 10), "the shown file's new server draws it")
+    eq(calls[#calls].client, other.id)
 
     -- q hides it; :LFDiagram shows it again
     vim.api.nvim_set_current_win(view.window())
@@ -1977,7 +2035,7 @@ test("view: a diagram drawn by the language server", function()
     assert(vim.wait(2000, function()
       return #of("lfnvim/render") > n
     end, 10), "drawn again")
-    eq(#of("lfnvim/version"), 1, "asked once per server whether it draws")
+    eq(#of("lfnvim/version"), 2, "asked once per server whether it draws")
   end)
   D.close()
   assert(not view.is_visible(), "closed")
@@ -1989,10 +2047,10 @@ test("view: a diagram drawn by the language server", function()
   assert(ok, e)
 end)
 
-test("view: a language server that cannot draw diagrams", function()
+test("view: a language server that cannot draw diagrams: the browser instead", function()
   local D, view, kitty = require("lf.diagram"), require("lf.diagram.view"), require("lf.diagram.kitty")
-  local lsp = require("lf.lsp")
-  local saved = { require_client = lsp.require_client, detect = kitty.detect }
+  local lsp, assets, config = require("lf.lsp"), require("lf.diagram.assets"), require("lf.config")
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, detect = kitty.detect, ensure = assets.ensure, ui_open = vim.ui.open }
   local asked = 0
   local fake = {
     id = 4343,
@@ -2001,6 +2059,7 @@ test("view: a language server that cannot draw diagrams", function()
     is_stopped = function()
       return false
     end,
+    notify = function() end,
     request = function(_, method, _, cb)
       asked = asked + 1
       vim.schedule(function()
@@ -2012,24 +2071,39 @@ test("view: a language server that cannot draw diagrams", function()
   lsp.require_client = function()
     return fake
   end
+  lsp.get_client = lsp.require_client
   kitty.detect = function()
     return true, "test"
   end
+  local dir = tmp .. "/viewer2"
+  vim.fn.mkdir(dir, "p")
+  vim.fn.writefile({ "<html>viewer</html>" }, dir .. "/index.html")
+  assets.ensure = function(_, cb)
+    cb(dir)
+  end
+  local opened = 0
+  vim.ui.open = function()
+    opened = opened + 1
+    return {}, nil
+  end
   local ok, e = pcall(function()
+    config.setup({ diagram = { port = 0, no_browser = false } })
     open(fixtures .. "/Hello.lf")
     messages = {}
     D.open("split")
     assert(vim.wait(1000, function()
-      return #messages > 0
-    end, 10), "told")
-    assert(messages[1]:find("does not draw diagrams", 1, true), messages[1])
-    assert(not view.is_visible() and not D.is_running(), "nothing opened")
-    D.open("split")
+      return opened > 0
+    end, 10), "the browser opened")
+    assert(messages[1] and messages[1]:find("does not draw diagrams", 1, true), tostring(messages[1]))
+    assert(not view.is_visible() and D.is_running(), "no window in Neovim")
+    D.open() -- (the browser is what is shown from now on: no message again)
     vim.wait(100)
-    eq(asked, 1, "asked the server once")
+    eq({ #messages, asked }, { 1, 1 }, "no message again, the server asked once")
   end)
   D.close()
-  lsp.require_client, kitty.detect = saved.require_client, saved.detect
+  lsp.require_client, lsp.get_client, kitty.detect, assets.ensure = saved.require_client, saved.get_client, saved.detect, saved.ensure
+  vim.ui.open = saved.ui_open
+  config.setup({})
   assert(ok, e)
 end)
 
