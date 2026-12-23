@@ -48,12 +48,6 @@ local defaults = {
     -- Where :LFDiagram shows the diagram: "browser", or inside Neovim in a
     -- "split" or "float" (needs kitty or Ghostty).
     display = "browser",
-    -- Who draws the diagram inside Neovim: "server" (lf.nvim's language
-    -- server jar draws it: no browser needed; clicks jump to code, zoom and
-    -- pan, but no expanding/collapsing or options yet), "chrome" (a headless
-    -- Chrome runs the browser viewer: all of it, ~370 MB more), or "auto"
-    -- (the server when it can, else Chrome).
-    renderer = "auto",
     -- Window command for display = "split".
     split = "botright vsplit",
     -- The float for display = "float": size (fraction of the editor), border,
@@ -62,13 +56,6 @@ local defaults = {
     -- beside it visible. Clicking an element jumps to its code and the float
     -- stays open (close_on_jump = true closes it).
     float = { width = 0.8, height = 0.8, border = "rounded", position = "center", close_on_jump = false },
-    -- Animate diagram changes (expand/collapse, fit, ...) inside Neovim. Off by
-    -- default: every animation frame is an image sent to the terminal, which
-    -- looks choppy, so the diagram goes straight to the end state. The browser
-    -- viewer always animates.
-    animate = false,
-    -- Chrome/Chromium used to render the diagram inside Neovim (auto-detected).
-    chrome = nil, ---@type string?
     -- How images reach the terminal: "file" (temporary files, flicker-free;
     -- the terminal must run on this machine), "stream" (inline data, works
     -- over SSH) or "auto" (file unless in an SSH session).
@@ -114,6 +101,9 @@ local function migrate(opts)
     end
     opts.enable_lsp = nil
   end
+  if opts.diagram then -- (Chrome drew diagrams in Neovim before the language server did)
+    opts.diagram.renderer, opts.diagram.chrome, opts.diagram.animate = nil, nil, nil
+  end
   if opts.build and opts.build.show_progress == false then
     opts.build.progress = false
   end
@@ -143,10 +133,6 @@ local function validate(o)
   vim.validate("diagram.float.position", o.diagram.float.position, function(v)
     return v == nil or v == "center" or v == "right" or v == "left" or v == "top" or v == "bottom"
   end, '"center", "right", "left", "top" or "bottom"')
-  vim.validate("diagram.renderer", o.diagram.renderer, function(v)
-    return v == "auto" or v == "server" or v == "chrome"
-  end, '"auto", "server" or "chrome"')
-  vim.validate("diagram.animate", o.diagram.animate, "boolean")
   vim.validate("diagram.transfer", o.diagram.transfer, function(v)
     return v == "auto" or v == "file" or v == "stream"
   end, '"auto", "file" or "stream"')

@@ -100,7 +100,7 @@ def run(proc, uri, root):
         }
     )
     version = request("lfnvim/version", None)
-    assert version == 1, "version %r" % version
+    assert version == 2, "version %r" % version
     r = request("lfnvim/render", {"uri": uri, "width": 800, "height": 400})
     assert not r.get("error"), r.get("error")
     png = base64.b64decode(r["png"])

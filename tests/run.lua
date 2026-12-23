@@ -1315,7 +1315,7 @@ test("diagram: :LFDiagram selects the element under the cursor once the model is
 end)
 
 ---------------------------------------------------------------------------
--- Diagrams inside Neovim (kitty graphics + headless Chrome)
+-- Diagrams inside Neovim (kitty graphics, drawn by the language server)
 ---------------------------------------------------------------------------
 
 test("kitty: placeholders and escape sequences", function()
@@ -1490,15 +1490,11 @@ test("config: diagram.display is validated; :LFDiagram completes displays", func
   eq(vim.fn.getcompletion("LFDiagram ", "cmdline"), { "browser", "split", "float" })
 end)
 
-local chrome_bin = require("lf.diagram.chrome").find()
-test("view: a page in headless Chrome is shown and clickable in a split/float", function()
-  if not chrome_bin or vim.env.LF_TEST_CHROME == "0" then
-    print("     (skipped: no Chrome)")
-    return
-  end
-  local kitty = require("lf.diagram.kitty")
-  local view = require("lf.diagram.view")
+test("view: the window: image cells, terminals, float placement, tab pages", function()
+  local kitty, view = require("lf.diagram.kitty"), require("lf.diagram.view")
   local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete, placed = kitty.placed }
+  real.tmux_clients, real.forget = kitty.tmux_clients, kitty.forget
+  local by_id = vim.lsp.get_client_by_id
   local shown, placed, deleted = {}, {}, {}
   kitty.detect = function()
     return true, "test"
@@ -1517,307 +1513,218 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
     deleted[#deleted + 1] = id
     placed[id] = nil
   end
-
-  -- A page that reports mouse events and its user agent over the WebSocket.
-  local dir = tmp .. "/page"
-  vim.fn.mkdir(dir, "p")
-  -- (the viewer's own WebSocket URL, from html/src/main.ts)
-  local main_ts = assert(require("lf.util").read_file(root .. "/html/src/main.ts"))
-  local ws_url = assert(main_ts:match("new DiagramConnection%((`[^`]+`)"), "main.ts: WebSocket URL")
-  vim.fn.writefile({
-    "<html><body style='margin:0;background:#3a6'><div id='header' style='height:45px'>x</div><script>",
-    "const scheme = location.protocol === 'https:' ? 'wss' : 'ws';",
-    "const ws = new WebSocket(" .. ws_url .. ");",
-    "const send = (o) => ws.readyState === 1 ? ws.send(JSON.stringify(o)) : ws.addEventListener('open', () => ws.send(JSON.stringify(o)));",
-    "const header = () => getComputedStyle(document.getElementById('header')).display;",
-    "addEventListener('load', () => send({ load: true, header: header(), w: innerWidth, h: innerHeight, animate: window.lfNvim && window.lfNvim.animate }));",
-    "for (const t of ['mousedown', 'mouseup', 'wheel']) addEventListener(t, (e) => send({ type: t, x: e.clientX, y: e.clientY, dy: e.deltaY }));",
-    "</script></body></html>",
-  }, dir .. "/index.html")
-  local events, agents = {}, {}
-  local srv = assert(require("lf.diagram.server").start({
-    host = "127.0.0.1",
-    port = 0,
-    root = dir,
-    token = "t0ken",
-    on_open = function(conn)
-      agents[#agents + 1] = conn.headers["user-agent"]
+  -- A language server that draws a new picture for each request.
+  local pictures, delay = 0, 0
+  local fake = {
+    id = 4141,
+    name = "lf_ls",
+    initialized = true,
+    offset_encoding = "utf-16",
+    is_stopped = function()
+      return false
     end,
-    on_message = function(_, text)
-      events[#events + 1] = vim.json.decode(text)
+    notify = function() end,
+    request = function(_, method, params, cb)
+      local res = method == "lfnvim/version" and 2 or nil
+      if method == "lfnvim/render" then
+        pictures = pictures + 1
+        res = {
+          png = vim.base64.encode("picture " .. pictures),
+          width = params.width,
+          height = params.height,
+          zoom = 1,
+          cx = 0,
+          cy = 0,
+          selected = vim.NIL,
+          selectedBox = vim.NIL,
+          ms = 1,
+        }
+      end
+      vim.defer_fn(function()
+        cb(nil, res)
+      end, delay)
+      return true, pictures
     end,
-  }))
-  local url = ("http://127.0.0.1:%d/t0ken/"):format(srv.port)
-  open(fixtures .. "/Hello.lf")
-  local code_win = vim.api.nvim_get_current_win()
-
-  local err = false
-  local first_wait_ms = view._first_wait_ms
-  view._first_wait_ms = 60000 -- (its limit must not stand in for the model below)
-  view.show("split", url, function(e)
-    err = e
-  end)
-  assert(view.is_visible(), "split opened")
-  eq(vim.api.nvim_get_current_win(), code_win, "focus stays in the code window")
-  -- Chrome's first start (new profile) can be slow on CI runners.
-  vim.wait(60000, function()
-    return err ~= false and #events > 0
-  end, 50)
-  assert(err ~= false, "browser did not start within 60 s")
-  eq(err, nil, "browser started")
-  -- The first picture of a page waits for its model and a frame drawn after
-  -- it (the half-built page is not worth sending over a slow link).
-  vim.wait(500)
-  eq(#shown, 0, "no picture of the page before its model")
-  view.on_model()
-  view._chrome():send("Runtime.evaluate", { expression = "document.body.style.background = '#3a7'" })
-  assert(vim.wait(10000, function()
-    return #shown > 0
-  end, 20), "drawn once the page has its model")
-  view._first_wait_ms = first_wait_ms
-  -- A later model (the language server was slow, or the file changed): its
-  -- frames are held until they pause, as the page shows it half-built.
-  vim.wait(1500) -- (frames already on their way)
-  local n = #shown
-  view.on_model()
-  local chrome = view._chrome()
-  for i = 1, 8 do
-    chrome:send("Runtime.evaluate", { expression = ("document.body.style.background = '#3a%d'"):format(i) })
-    vim.wait(50)
+  }
+  vim.lsp.get_client_by_id = function(id)
+    return id == fake.id and fake or by_id(id)
   end
-  eq(#shown, n, "no picture while the page changes after a model")
-  assert(vim.wait(5000, function()
-    return #shown > n
-  end, 20), "drawn once the page settles")
-  -- ... or with no frame from Chrome at all
-  chrome:send("Page.stopScreencast")
-  vim.wait(1500)
-  n = #shown
-  chrome:send("Runtime.evaluate", { expression = "document.body.style.background = '#3a9'" })
-  view.on_model()
-  assert(vim.wait(5000, function()
-    return #shown > n
-  end, 20), "drawn after a model even when Chrome sends no frame")
-  chrome:send("Page.startScreencast", { format = "png" })
-  local win = view.window()
-  local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
-  eq(
-    events[1],
-    { load = true, header = "none", w = cols * 10, h = rows * 20, animate = false },
-    "page sized to the window, header hidden, animations off"
-  )
-  assert(agents[1]:find(view.UA_TAG, 1, true), "user agent tagged: " .. tostring(agents[1]))
-  eq({ shown[#shown].cols, shown[#shown].rows }, { cols, rows }, "image covers the window")
-  local first = shown[#shown].id
-  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, first, "placeholders carry the image id")
-  local buf = vim.api.nvim_win_get_buf(win)
-  eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
-  eq(vim.bo[buf].filetype, "lfdiagram")
-  local dbl = vim.api.nvim_buf_call(buf, function()
-    return vim.fn.maparg("<2-LeftMouse>", "n", false, true)
-  end)
-  eq(dbl.buffer, 1, "double-clicks are mapped in the diagram (other plugins' mappings do not apply)")
-  vim.api.nvim_set_hl(0, "Normal", { fg = 0xdddddd, bg = 0x101010 })
-  vim.api.nvim_set_hl(0, "NormalNC", { bg = 0x202020 })
-  vim.api.nvim_exec_autocmds("ColorScheme", {})
-  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).bg, 0x101010, "image cells keep the Normal background (no redraw on focus change)")
-
-  -- <CR> clicks the cell under the cursor (at its centre, in page pixels).
-  vim.api.nvim_set_current_win(win)
-  vim.api.nvim_win_set_cursor(win, { 3, 0 })
-  vim.cmd("normal! 0" .. "4l")
-  events = {}
-  vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
-  vim.wait(5000, function()
-    return #events >= 2
-  end, 50)
-  eq(events[1], { type = "mousedown", x = 45, y = 50 }, "press at the centre of cell (2, 4)")
-  eq(events[2].type, "mouseup")
-  events = {}
-  vim.api.nvim_feedkeys("+", "x", false)
-  vim.wait(5000, function()
-    return #events >= 1
-  end, 50)
-  eq({ events[1].type, events[1].dy < 0 }, { "wheel", true }, "+ zooms in (wheel up)")
-
-  -- A load that fails (Chrome's error page) is retried with the viewer's URL
-  local chrome, page_url = view._chrome()
-  local function href()
-    local v
-    chrome:send("Runtime.evaluate", { expression = "location.href", returnByValue = true }, function(_, r)
-      v = r and r.result and r.result.value or false
+  local ok, e = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    local code_win = vim.api.nvim_get_current_win()
+    local uri = vim.uri_from_bufnr(0)
+    local function show(mode)
+      local err = false
+      view.show(mode, fake.id, uri, nil, function(x)
+        err = x
+      end)
+      eq(err, nil, "shown")
+    end
+    local function drawn(n, what)
+      assert(vim.wait(2000, function()
+        return #shown > n
+      end, 10), what)
+    end
+    show("split")
+    assert(view.is_visible(), "split opened")
+    eq(vim.api.nvim_get_current_win(), code_win, "focus stays in the code window")
+    drawn(0, "a picture is shown")
+    local win = view.window()
+    local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
+    eq({ shown[#shown].cols, shown[#shown].rows }, { cols, rows }, "image covers the window")
+    local first = shown[#shown].id
+    eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, first, "placeholders carry the image id")
+    local buf = vim.api.nvim_win_get_buf(win)
+    eq(vim.api.nvim_buf_line_count(buf), rows, "one placeholder line per row")
+    eq(vim.bo[buf].filetype, "lfdiagram")
+    local dbl = vim.api.nvim_buf_call(buf, function()
+      return vim.fn.maparg("<2-LeftMouse>", "n", false, true)
     end)
-    vim.wait(3000, function()
-      return v ~= nil
-    end, 20)
-    return v
-  end
-  chrome:send("Page.navigate", { url = "http://127.0.0.1:1/" }) -- nothing listens there
-  assert(vim.wait(5000, function()
-    return tostring(href()):find("^chrome%-error:") ~= nil
-  end, 100), "the error page is shown")
-  assert(vim.wait(10000, function()
-    return href() == page_url
-  end, 200), "and the viewer is loaded again")
+    eq(dbl.buffer, 1, "double-clicks are mapped in the diagram (other plugins' mappings do not apply)")
+    vim.api.nvim_set_hl(0, "Normal", { fg = 0xdddddd, bg = 0x101010 })
+    vim.api.nvim_set_hl(0, "NormalNC", { bg = 0x202020 })
+    vim.api.nvim_exec_autocmds("ColorScheme", {})
+    eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).bg, 0x101010, "image cells keep the Normal background (no redraw on focus change)")
 
-  -- In the split, l moves the cursor (in the float it docks)
-  local was = vim.api.nvim_get_current_win()
-  vim.api.nvim_set_current_win(view.window())
-  vim.api.nvim_win_set_cursor(0, { 1, 0 })
-  vim.api.nvim_feedkeys("3l", "x", false)
-  eq(vim.fn.virtcol("."), 4, "3l moves the cursor in the split")
-  vim.api.nvim_set_current_win(was)
+    -- In the split, l moves the cursor (in the float it docks)
+    vim.api.nvim_set_current_win(win)
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.api.nvim_feedkeys("3l", "x", false)
+    eq(vim.fn.virtcol("."), 4, "3l moves the cursor in the split")
+    vim.api.nvim_set_current_win(code_win)
 
-  -- Hide and show again (the page stays loaded), then as a float.
-  vim.api.nvim_feedkeys("q", "x", false)
-  assert(not view.is_visible() and view.is_running(), "hidden, browser kept")
-  view.show("float", url)
-  assert(view.is_visible() and view.is_current(), "float focused")
-  eq(vim.api.nvim_win_get_config(view.window()).relative, "editor")
-  local n = #shown
-  vim.wait(5000, function()
-    return #shown > n
-  end, 50)
-  assert(#shown > n, "float redrawn")
-  -- kitty leaves placeholders drawn before their image blank: a new
-  -- transmission goes under a new id, so that they are drawn again.
-  local id = shown[#shown].id
-  assert(id ~= first, "a new transmission uses a new id")
-  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, id, "placeholders follow the new id")
-  assert(vim.tbl_contains(deleted, first), "the old image is deleted")
+    -- Hide and show again, as a float.
+    view.hide()
+    assert(not view.is_visible() and view.is_running(), "hidden, the diagram kept")
+    local n = #shown
+    show("float")
+    assert(view.is_visible() and view.is_current(), "float focused")
+    eq(vim.api.nvim_win_get_config(view.window()).relative, "editor")
+    drawn(n, "float drawn")
+    -- kitty leaves placeholders drawn before their image blank: a new
+    -- transmission goes under a new id, so that they are drawn again.
+    local id = shown[#shown].id
+    assert(id ~= first, "a new transmission uses a new id")
+    eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, id, "placeholders follow the new id")
+    assert(vim.tbl_contains(deleted, first), "the old image is deleted")
+    vim.wait(100) -- (the picture drawn for the float's size)
 
-  -- A terminal attached since (a new tmux client, e.g. after reconnecting)
-  -- has none of the images: the picture is sent again in full, under a new
-  -- id. Running :LFDiagram again does the same (the way to repaint by hand).
-  local clients = { ["100"] = true }
-  real.tmux_clients, real.forget = kitty.tmux_clients, kitty.forget
-  kitty.tmux_clients = function(cb)
-    cb(vim.deepcopy(clients))
-  end
-  kitty.forget = function()
-    placed = {}
-  end
-  local function focus()
-    vim.api.nvim_exec_autocmds("FocusGained", {})
-    vim.wait(100) -- (the answer is handled on the main loop)
-  end
-  -- (frames of the page may still come meanwhile, under the same id)
-  focus()
-  id = shown[#shown].id
-  focus()
-  eq(shown[#shown].id, id, "the same terminals: no new transmission")
-  clients["200"] = true
-  focus()
-  assert(shown[#shown].id ~= id, "a new terminal: the picture is sent again, under a new id")
-  eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, shown[#shown].id, "placeholders follow it")
-  clients["100"] = nil
-  id = shown[#shown].id
-  focus()
-  eq(shown[#shown].id, id, "a terminal leaving: no new transmission")
-  view.show("float", url)
-  assert(shown[#shown].id ~= id, ":LFDiagram again sends the picture again, under a new id")
+    -- A terminal attached since (a new tmux client, e.g. after reconnecting)
+    -- has none of the images: the picture is sent again in full, under a new
+    -- id. Running :LFDiagram again does the same (the way to repaint by hand).
+    local clients = { ["100"] = true }
+    kitty.tmux_clients = function(cb)
+      cb(vim.deepcopy(clients))
+    end
+    kitty.forget = function()
+      placed = {}
+    end
+    local function focus()
+      vim.api.nvim_exec_autocmds("FocusGained", {})
+      vim.wait(100) -- (the answer is handled on the main loop)
+    end
+    focus()
+    id = shown[#shown].id
+    focus()
+    eq(shown[#shown].id, id, "the same terminals: no new transmission")
+    clients["200"] = true
+    focus()
+    assert(shown[#shown].id ~= id, "a new terminal: the picture is sent again, under a new id")
+    eq(vim.api.nvim_get_hl(0, { name = "LfDiagramImage" }).fg, shown[#shown].id, "placeholders follow it")
+    clients["100"] = nil
+    id = shown[#shown].id
+    focus()
+    eq(shown[#shown].id, id, "a terminal leaving: no new transmission")
+    show("float")
+    assert(shown[#shown].id ~= id, ":LFDiagram again sends the picture again, under a new id")
 
-  -- A jump target hidden under the float is scrolled to just above it.
-  local fwin = view.window()
-  local code_buf = vim.api.nvim_win_get_buf(code_win)
-  local scratch = vim.api.nvim_create_buf(false, true)
-  local text = {}
-  for i = 1, 200 do
-    text[i] = ("    "):rep(5) .. "line " .. i
-  end
-  vim.api.nvim_buf_set_lines(scratch, 0, -1, false, text)
-  vim.api.nvim_win_set_buf(code_win, scratch)
-  vim.api.nvim_win_set_cursor(code_win, { 100, 20 }) -- at "line", under the float
-  vim.api.nvim_win_call(code_win, function()
-    vim.cmd("normal! zz")
+    -- A jump target hidden under the float is scrolled to just above it.
+    local fwin = view.window()
+    local code_buf = vim.api.nvim_win_get_buf(code_win)
+    local scratch = vim.api.nvim_create_buf(false, true)
+    local text = {}
+    for i = 1, 200 do
+      text[i] = ("    "):rep(5) .. "line " .. i
+    end
+    vim.api.nvim_buf_set_lines(scratch, 0, -1, false, text)
+    vim.api.nvim_win_set_buf(code_win, scratch)
+    vim.api.nvim_win_set_cursor(code_win, { 100, 20 }) -- at "line", under the float
+    vim.api.nvim_win_call(code_win, function()
+      vim.cmd("normal! zz")
+    end)
+    local ftop = vim.api.nvim_win_get_position(fwin)[1] -- 0-based row of the border
+    local wtop = vim.api.nvim_win_get_position(code_win)[1] + 1
+    local function row100()
+      return wtop + 100 - vim.fn.line("w0", code_win)
+    end
+    assert(row100() > ftop + 1, "line 100 starts under the float")
+    view.reveal(code_win)
+    eq(row100(), ftop, "line 100 just above the float")
+    -- docked at the top, with a status line of its own: just below it
+    vim.api.nvim_set_current_win(fwin)
+    vim.api.nvim_feedkeys("k", "x", false)
+    vim.wo[fwin].statusline = "diagram"
+    local status = vim.fn.getwininfo(fwin)[1].status_height or 0
+    local below = vim.api.nvim_win_get_position(fwin)[1] + vim.api.nvim_win_get_config(fwin).height + 2 + status + 1
+    vim.api.nvim_win_set_cursor(code_win, { 100, 20 })
+    vim.api.nvim_win_call(code_win, function()
+      vim.cmd("normal! zt")
+    end)
+    view.reveal(code_win)
+    eq(row100(), below, "line 100 just below the top float, its status line counted")
+    vim.wo[fwin].statusline = ""
+    vim.api.nvim_feedkeys("m", "x", false)
+    vim.api.nvim_win_set_buf(code_win, code_buf)
+    vim.api.nvim_buf_delete(scratch, { force = true })
+
+    -- Window keys move and resize the float, for the session.
+    vim.api.nvim_set_current_win(fwin)
+    local lines = vim.o.lines - vim.o.cmdheight - 1
+    vim.api.nvim_feedkeys("j", "x", false)
+    local fc = vim.api.nvim_win_get_config(fwin)
+    eq({ fc.col, fc.row + fc.height + 2 }, { 0, lines }, "j docks the float at the bottom")
+    eq(require("lf.config").diagram.float.position, "bottom", "and the next float opens there")
+    vim.api.nvim_feedkeys(vim.keycode("3<C-w>-"), "x", false)
+    eq(vim.api.nvim_win_get_config(fwin).height, fc.height - 3, "3<C-w>- makes it 3 lines shorter")
+    vim.api.nvim_feedkeys("m", "x", false)
+    fc = vim.api.nvim_win_get_config(fwin)
+    eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "m centres it")
+    view.focus_code()
+    eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
+
+    -- Tab pages: no drawing for a window in another tab page; :LFDiagram in
+    -- another tab page moves the view there.
+    vim.wait(100)
+    local tab1 = vim.api.nvim_get_current_tabpage()
+    delay = 200
+    vim.api.nvim_set_current_win(fwin)
+    vim.api.nvim_feedkeys("r", "x", false) -- (its picture comes once away)
+    n = #shown
+    vim.cmd("tabnew")
+    assert(not view.is_visible(), "not visible from another tab page")
+    vim.wait(500)
+    eq(#shown, n, "nothing drawn for a window in another tab page")
+    vim.api.nvim_set_current_tabpage(tab1)
+    drawn(n, "drawn on returning to its tab page")
+    delay = 0
+    vim.cmd("tabnext")
+    show("float")
+    assert(view.is_visible() and view.is_current(), "moved to this tab page")
+    assert(not vim.api.nvim_win_is_valid(fwin), "the window in the other tab page is closed")
+    vim.cmd("tabclose")
+    view.stop()
+    assert(not view.is_visible() and not view.is_running(), "closed")
   end)
-  local ftop = vim.api.nvim_win_get_position(fwin)[1] -- 0-based row of the border
-  local wtop = vim.api.nvim_win_get_position(code_win)[1] + 1
-  local function row100()
-    return wtop + 100 - vim.fn.line("w0", code_win)
-  end
-  assert(row100() > ftop + 1, "line 100 starts under the float")
-  view.reveal(code_win)
-  eq(row100(), ftop, "line 100 just above the float")
-  -- docked at the top, with a status line of its own: just below it
-  vim.api.nvim_set_current_win(fwin)
-  vim.api.nvim_feedkeys("k", "x", false)
-  vim.wo[fwin].statusline = "diagram"
-  local status = vim.fn.getwininfo(fwin)[1].status_height or 0
-  local below = vim.api.nvim_win_get_position(fwin)[1] + vim.api.nvim_win_get_config(fwin).height + 2 + status + 1
-  vim.api.nvim_win_set_cursor(code_win, { 100, 20 })
-  vim.api.nvim_win_call(code_win, function()
-    vim.cmd("normal! zt")
-  end)
-  view.reveal(code_win)
-  eq(row100(), below, "line 100 just below the top float, its status line counted")
-  vim.wo[fwin].statusline = ""
-  vim.api.nvim_feedkeys("m", "x", false)
-  vim.api.nvim_win_set_buf(code_win, code_buf)
-  vim.api.nvim_buf_delete(scratch, { force = true })
-
-  -- Window keys move and resize the float, for the session.
-  vim.api.nvim_set_current_win(fwin)
-  local lines = vim.o.lines - vim.o.cmdheight - 1
-  vim.api.nvim_feedkeys("j", "x", false)
-  local fc = vim.api.nvim_win_get_config(fwin)
-  eq({ fc.col, fc.row + fc.height + 2 }, { 0, lines }, "j docks the float at the bottom")
-  eq(require("lf.config").diagram.float.position, "bottom", "and the next float opens there")
-  vim.api.nvim_feedkeys(vim.keycode("3<C-w>-"), "x", false)
-  eq(vim.api.nvim_win_get_config(fwin).height, fc.height - 3, "3<C-w>- makes it 3 lines shorter")
-  vim.api.nvim_feedkeys("m", "x", false)
-  fc = vim.api.nvim_win_get_config(fwin)
-  eq(fc.col, math.floor((vim.o.columns - fc.width - 2) / 2), "m centres it")
-  view.focus_code()
-  eq(vim.api.nvim_get_current_win(), code_win, "focus_code returns to the code window")
-
-  -- Tab pages: no drawing for a window in another tab page; :LFDiagram in
-  -- another tab page moves the view there.
-  local tab1 = vim.api.nvim_get_current_tabpage()
-  vim.cmd("tabnew")
-  assert(not view.is_visible(), "not visible from another tab page")
-  n = #shown
-  local chrome = view._chrome()
-  chrome:send("Runtime.evaluate", { expression = "document.body.style.background = '#a36'" })
-  vim.wait(1500)
-  eq(#shown, n, "nothing drawn for a window in another tab page")
-  vim.api.nvim_set_current_tabpage(tab1)
-  assert(vim.wait(3000, function()
-    return #shown > n
-  end, 50), "drawn on returning to its tab page")
-  vim.cmd("tabnext")
-  view.show("float", url)
-  assert(view.is_visible() and view.is_current(), "moved to this tab page")
-  assert(not vim.api.nvim_win_is_valid(fwin), "the window in the other tab page is closed")
-  vim.cmd("tabclose")
-
-  -- Closed for long, the browser is stopped (it takes memory in every
-  -- Neovim that showed a diagram); opening again starts a new one.
-  local idle_ms = view._idle_ms
-  view._idle_ms = 200
-  view.hide()
-  assert(vim.wait(5000, function()
-    return not view.is_running()
-  end, 50), "browser stopped once the view was closed for long")
-  n = #shown
-  view.show("float", url)
-  assert(view.is_running(), "started again")
-  assert(vim.wait(20000, function()
-    return #shown > n
-  end, 50), "and the page is shown again")
-  view._idle_ms = idle_ms
   view.stop()
-  assert(not view.is_visible(), "closed")
-  vim.wait(5000, function()
-    return not view.is_running()
-  end, 50)
-  srv:close()
   for k, v in pairs(real) do
     kitty[k] = v
   end
+  vim.lsp.get_client_by_id = by_id
+  require("lf.config").setup({})
+  assert(ok, e)
 end)
 
-test("view: a diagram drawn by the language server (no Chrome)", function()
+test("view: a diagram drawn by the language server", function()
   local D, view, kitty = require("lf.diagram"), require("lf.diagram.view"), require("lf.diagram.kitty")
   local lsp, config = require("lf.lsp"), require("lf.config")
   local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete, placed = kitty.placed }
@@ -1860,9 +1767,10 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
       calls[#calls + 1] = { method = method, params = vim.deepcopy(params) }
       local res, err
       if method == "lfnvim/version" then
-        res = 1
+        res = 2
       elseif method == "lfnvim/render" then
         picture = picture + 1
+        local selected = params.select or (params.selectAt and "KNode:sel:" .. params.selectAt.line) or nil
         res = fail and { error = fail }
           or {
             png = vim.base64.encode("picture " .. picture),
@@ -1871,10 +1779,31 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
             zoom = params.zoom or 2,
             cx = params.cx or 100,
             cy = params.cy or 50,
+            selected = selected or vim.NIL,
+            selectedBox = selected and { 10, 10, 20, 20 } or vim.NIL,
             ms = 1,
           }
       elseif method == "lfnvim/locate" then
-        res = { uri = target, range = { start = { line = 14, character = 0 }, ["end"] = { line = 19, character = 1 } }, kind = "Reactor" }
+        res = {
+          uri = target,
+          range = { start = { line = 14, character = 0 }, ["end"] = { line = 19, character = 1 } },
+          kind = "Reactor",
+          key = "KNode:sink",
+          expandable = true,
+        }
+      elseif method == "lfnvim/toggle" then
+        res = { done = true, expanded = true }
+      elseif method == "lfnvim/elements" then
+        -- two reactors: at cells (1, 2) and (4, 10) of 10x20-pixel cells
+        res = { { box = { 20, 20, 40, 30 }, key = "a" }, { box = { 100, 80, 60, 40 }, key = "b" } }
+      elseif method == "lfnvim/options" then
+        res = {
+          { id = "C1", name = "Appearance", type = "category", value = true },
+          { id = "K1", name = "Reaction Names", type = "check", value = false, category = "C1" },
+          { id = "H1", name = "Reactor Parameters", type = "choice", value = "None", values = { "None", "Table in Body" } },
+        }
+      elseif method == "lfnvim/setOption" then
+        res = true
       else
         err = { message = "unknown " .. method }
       end
@@ -1895,11 +1824,13 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
   local ok, e = pcall(function()
     open(fixtures .. "/Hello.lf")
     local code_win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_cursor(code_win, { 16, 2 })
     D.open("split")
     assert(vim.wait(2000, function()
       return #shown >= 1
     end, 20), "a picture is shown")
-    assert(view.is_native(), "drawn by the server")
+    eq(of("lfnvim/render")[1].params.selectAt, { uri = target, line = 15, character = 2 }, "what is under the cursor is highlighted")
+    assert(view.is_running(), "shown")
     assert(not D.is_running(), "no diagram server (no port)")
     local win = view.window()
     local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
@@ -1920,6 +1851,7 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
     vim.cmd("normal! 04l")
     vim.api.nvim_feedkeys("+", "x", false)
     r = rendered(2)
+    eq(r.select, "KNode:sel:15", "and stays highlighted")
     local x, y = 45, 50 -- centre of cell (2, 4)
     local px, py = 100 + (x - cols * 5) / 2, 50 + (y - rows * 10) / 2
     eq(r.zoom, 2.5, "zoomed in by a step")
@@ -1940,6 +1872,65 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
       return vim.api.nvim_win_get_cursor(code_win)[1] == 15
     end, 10), "the code window shows the reactor")
     eq(vim.api.nvim_get_current_win(), win, "and the split keeps the focus")
+    assert(vim.wait(2000, function()
+      return of("lfnvim/render")[#of("lfnvim/render")].params.select == "KNode:sink"
+    end, 10), "the clicked element is highlighted")
+
+    -- za expands/collapses the reactor under the cursor, and draws again
+    local n0 = #of("lfnvim/render")
+    vim.api.nvim_feedkeys("za", "x", false)
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/toggle") == 1 and #of("lfnvim/render") > n0
+    end, 10), "toggled and drawn")
+    eq({ of("lfnvim/toggle")[1].params.x, of("lfnvim/toggle")[1].params.y }, { 45, 50 })
+
+    -- <Tab> moves the cursor to the next reactor
+    vim.api.nvim_win_set_cursor(win, { 1, 0 })
+    vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "x", false)
+    assert(vim.wait(2000, function()
+      return vim.api.nvim_win_get_cursor(win)[1] ~= 1 or vim.fn.col(".") > 1
+    end, 10), "moved")
+    eq({ vim.fn.winline() - 1, vim.fn.wincol() - 1 }, { 1, 4 }, "to the first reactor's title")
+    vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "x", false)
+    vim.wait(200)
+    eq({ vim.fn.winline() - 1, vim.fn.wincol() - 1 }, { 4, 13 }, "then the next")
+
+    -- o: the options, as a menu
+    local select = vim.ui.select
+    local menu
+    vim.ui.select = function(items, opts, on_choice)
+      menu = vim.tbl_map(function(it)
+        return opts.format_item and opts.format_item(it) or it
+      end, items)
+      on_choice(items[1])
+    end
+    n0 = #of("lfnvim/render")
+    vim.api.nvim_feedkeys("o", "x", false)
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/setOption") == 1 and #of("lfnvim/render") > n0
+    end, 10), "an option set, and drawn again")
+    vim.ui.select = select
+    eq(menu, { "[ ] Appearance › Reaction Names", "    Reactor Parameters: None" })
+    eq(of("lfnvim/setOption")[1].params, { id = "K1", value = true })
+
+    -- With code → diagram on, moving the cursor in the code highlights what is there
+    D.set_sync(true)
+    D.close() -- (a view opened with it on follows the cursor from the start)
+    vim.api.nvim_set_current_win(code_win)
+    D.open("split")
+    assert(vim.wait(2000, function()
+      return view.window() ~= nil and #of("lfnvim/render") > n0 + 1
+    end, 10), "opened again")
+    win = view.window()
+    vim.api.nvim_set_current_win(code_win)
+    vim.api.nvim_win_set_cursor(code_win, { 8, 2 })
+    vim.api.nvim_exec_autocmds("CursorMoved", { buffer = vim.api.nvim_get_current_buf() })
+    assert(vim.wait(2000, function()
+      local p = of("lfnvim/render")[#of("lfnvim/render")].params
+      return p.selectAt and p.selectAt.line == 7
+    end, 10), "the cursor is followed")
+    D.set_sync(false)
+    vim.api.nvim_set_current_win(win)
 
     -- Changes sent to the server draw it again; several at once draw once more.
     local n = #of("lfnvim/render")
@@ -1982,7 +1973,7 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
     assert(not view.is_visible(), "hidden")
     n = #of("lfnvim/render")
     D.open("float")
-    assert(view.is_visible() and view.is_native(), "shown again, as a float")
+    assert(view.is_visible() and view.is_running(), "shown again, as a float")
     assert(vim.wait(2000, function()
       return #of("lfnvim/render") > n
     end, 10), "drawn again")
@@ -1998,10 +1989,10 @@ test("view: a diagram drawn by the language server (no Chrome)", function()
   assert(ok, e)
 end)
 
-test("view: a server that cannot draw: Chrome, or an error with renderer = server", function()
+test("view: a language server that cannot draw diagrams", function()
   local D, view, kitty = require("lf.diagram"), require("lf.diagram.view"), require("lf.diagram.kitty")
-  local lsp, config, chrome = require("lf.lsp"), require("lf.config"), require("lf.diagram.chrome")
-  local saved = { require_client = lsp.require_client, detect = kitty.detect, find = chrome.find, open = D._open_with }
+  local lsp = require("lf.lsp")
+  local saved = { require_client = lsp.require_client, detect = kitty.detect }
   local asked = 0
   local fake = {
     id = 4343,
@@ -2024,38 +2015,21 @@ test("view: a server that cannot draw: Chrome, or an error with renderer = serve
   kitty.detect = function()
     return true, "test"
   end
-  chrome.find = function()
-    return "/bin/true"
-  end
-  local opened
-  D._open_with = function(_, _, _, where)
-    opened = where
-  end
   local ok, e = pcall(function()
     open(fixtures .. "/Hello.lf")
-    config.setup({ diagram = { renderer = "server" } })
     messages = {}
     D.open("split")
     assert(vim.wait(1000, function()
       return #messages > 0
     end, 10), "told")
     assert(messages[1]:find("does not draw diagrams", 1, true), messages[1])
-    assert(opened == nil and not view.is_visible(), "nothing opened")
-    config.setup({ diagram = { renderer = "auto" } })
+    assert(not view.is_visible() and not D.is_running(), "nothing opened")
     D.open("split")
-    assert(vim.wait(1000, function()
-      return opened ~= nil
-    end, 10), "opened")
-    eq(opened, "split", "Chrome draws it")
+    vim.wait(100)
     eq(asked, 1, "asked the server once")
-    opened = nil
-    config.setup({ diagram = { renderer = "chrome" } })
-    require("lf.diagram.render")._forget(fake.id)
-    D.open("split")
-    eq({ opened, asked }, { "split", 1 }, "renderer = chrome does not ask")
   end)
-  lsp.require_client, kitty.detect, chrome.find, D._open_with = saved.require_client, saved.detect, saved.find, saved.open
-  config.setup({})
+  D.close()
+  lsp.require_client, kitty.detect = saved.require_client, saved.detect
   assert(ok, e)
 end)
 

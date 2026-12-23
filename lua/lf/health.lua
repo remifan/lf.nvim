@@ -105,13 +105,9 @@ function M.check()
   else
     report("Diagrams in Neovim unavailable: " .. terminal)
   end
-  local chrome = require("lf.diagram.chrome").find()
-  if chrome then
-    h.ok("Chrome for diagrams in Neovim: " .. chrome)
-  elseif (require("lf.config").diagram.renderer or "auto") ~= "chrome" then
-    h.info("Chrome/Chromium not found: only lf.nvim's language server jar draws diagrams in Neovim then")
-  else
-    report("Chrome/Chromium not found (needed for diagram.renderer = \"chrome\"; set `diagram.chrome`)")
+  local jar = require("lf.lsp").find_jar()
+  if jar and jar ~= require("lf.lsp_install").installed() then
+    h.info("The language server jar is not lf.nvim's: only lf.nvim's draws diagrams in Neovim (:LFLspInstall)")
   end
   if vim.fn.executable("lfd") == 1 then
     h.ok("lfd found (:LFDiagramExport)")

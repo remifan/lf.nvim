@@ -68,10 +68,10 @@ the port (`ssh -L 8765:127.0.0.1:8765 …`).
 
 With `:LFDiagram split` (or `float`) the diagram is drawn in a Neovim window
 with the kitty graphics protocol, mouse and keyboard included. The language
-server installed by `:LFLspInstall` draws it itself: no browser, and it redraws
-as you edit. Clicks jump to the code; the wheel, drag and `+` `-` zoom and pan.
-With another server, or `diagram.renderer = "chrome"`, the browser viewer runs
-in a headless Chrome instead, which also expands and collapses reactors. The
+server installed by `:LFLspInstall` draws it itself: no browser and no port, so
+each Neovim has its own, and it redraws as you edit. Clicks jump to the code, a
+double-click expands a reactor, the cursor in the code highlights its element,
+`o` changes the diagram options; the wheel, drag and `+` `-` zoom and pan. The
 float stays open when a click jumps to the code, and can be docked to a side
 (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l` dock it and `m`
 centres it. This needs kitty or Ghostty (tmux works with `allow-passthrough
@@ -88,7 +88,7 @@ on`); see `:help lf-diagram-nvim`.
 | [`html/`](html) | The KLighD diagram viewer page served by `:LFDiagram` |
 | `queries/lf/` | Highlights, injections, folds, indents, locals, text objects |
 | [`lsp-render/`](lsp-render) | Added to the language server jar: diagrams drawn as pictures, for the view in Neovim |
-| `lua/lf/` | The plugin; `lua/lf/diagram/` is the diagram server, Chrome and kitty view |
+| `lua/lf/` | The plugin; `lua/lf/diagram/` is the viewer's server and the view in Neovim |
 
 The grammar in `tree-sitter-lf/` is generated from the upstream Xtext grammar:
 

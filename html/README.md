@@ -3,9 +3,8 @@
 The web page behind `:LFDiagram`: the
 [KLighD](https://github.com/kieler/klighd-vscode) diagram client (on
 [Sprotty](https://sprotty.org/)) that the Lingua Franca VS Code extension
-uses, packaged as a stand-alone page. It is the same page in a browser tab
-and inside Neovim (`split`/`float`, where a headless Chrome renders it and
-kitty graphics draw it).
+uses, packaged as a stand-alone page, for `:LFDiagram browser`. (Inside
+Neovim the language server draws the diagram itself: see `lsp-render/`.)
 
 | File | |
 | --- | --- |

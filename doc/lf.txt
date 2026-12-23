@@ -72,13 +72,10 @@ Defaults:
       },
       diagram = {
         display = "browser",        -- or "split"/"float", see |lf-diagram-nvim|
-        renderer = "auto",          -- in Neovim: "server" or "chrome" draws
         split = "botright vsplit",  -- window command for "split"
         float = { width = 0.8, height = 0.8, border = "rounded",
                   position = "center", -- or docked: "right"/"left"/"top"/"bottom"
                   close_on_jump = false },
-        animate = false,            -- animate changes inside Neovim
-        chrome = nil,               -- Chrome/Chromium binary (auto-detected)
         transfer = "auto",          -- images as "file" or "stream" (SSH)
         cell_size = nil,            -- { w, h } pixels, if not reported
         host = "127.0.0.1",
@@ -236,31 +233,26 @@ Each Neovim runs its own server. When the port is taken (another Neovim
 shows diagrams too), the next free one of the 9 after it is used, then any
 free port, and a message says which: forward 8765-8774 to cover several.
 Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
-`stdpath("log")/lf-diagram.log` (and the headless browser's output to
-`lf-chrome.log`).
+`stdpath("log")/lf-diagram.log`.
 
 Diagrams inside Neovim                                        *lf-diagram-nvim*
 
 With `diagram.display = "split"` or `"float"` (or `:LFDiagram split`) the
 diagram is shown in a window instead of the browser, as an image with the
-kitty graphics protocol. Who draws it (`diagram.renderer`):
-
-  - "server": the language server itself, when it is lf.nvim's jar
-    (|:LFLspInstall|; jars from elsewhere can't). No browser, no port; the
-    picture is redrawn at the window's size and after each change. Clicking
-    an element jumps to its code; wheel, `+`/`-`, drag and `H J K L` zoom and
-    pan, `=` fits. Not yet: expanding and collapsing reactors, the options
-    sidebar, code → diagram selection, <Tab>.
-  - "chrome": a headless Chrome runs the browser viewer, so the diagram looks
-    and behaves as in the browser: navigation in both directions, the
-    sidebar, expanding and collapsing reactors. It takes ~370 MB more.
-  - "auto" (default): the server when it can, else Chrome.
+kitty graphics protocol. The language server draws it itself, at the
+window's size, and again after each change: no browser and no port, so any
+number of Neovim instances can show diagrams side by side. As in the browser,
+clicking an element highlights it and jumps to its code, a double-click (or
+`za`) expands or collapses a reactor, and with |:LFDiagramSync| on, the
+element under the cursor in the code is highlighted (brought into view if it
+is outside). `o` lists the diagram options of the browser's sidebar (reaction
+names, parameters, layout, ...) to change one.
 
 Requirements:
+  - lf.nvim's language server jar (|:LFLspInstall|): jars from elsewhere
+    don't draw diagrams (use the browser with those)
   - a terminal supporting kitty graphics with Unicode placeholders: kitty
     0.28+ or Ghostty, and 'termguicolors' (recommended)
-  - for "chrome": Chrome or Chromium (`diagram.chrome`, `$CHROME_PATH`, or
-    found in $PATH)
   - inside tmux: passthrough and true colour for the outer terminal: >tmux
         set -g allow-passthrough on
         set -as terminal-features ",xterm-kitty:RGB"
@@ -287,14 +279,10 @@ turns into a drag (pan).
 A click that opens another file (the definition of an instance) leaves the
 diagram showing the same file, so a double-click still lands on it; the
 diagram follows the next LF file you switch to, or the current one with
-|:LFDiagram|. Hiding the window (`q`, |:LFDiagramToggle|) keeps the page
-loaded, so it reopens at once; |:LFDiagramClose| stops the browser, and so
-does 10 minutes hidden (it takes ~370 MB, in each Neovim that showed a
-diagram): the next |:LFDiagram| starts it again, in about a second.
-
-Changes (expanding, collapsing, fitting) are not animated inside Neovim: each
-animation frame would be an image sent to the terminal, which looks choppy.
-Set `diagram.animate = true` to animate them anyway; the browser always does.
+|:LFDiagram|. Hiding the window (`q`, |:LFDiagramToggle|) keeps the zoom and
+the selection for the next |:LFDiagram|; |:LFDiagramClose| forgets them.
+Changes (expanding, collapsing, fitting) are not animated: each animation
+frame would be an image sent to the terminal.
 
 `<leader>ld` (|:LFDiagram|) in the code brings the diagram back where it was
 last shown, on the current file, with the element under the cursor selected
@@ -302,14 +290,16 @@ and zoomed to; in the diagram the same key hides it.
 
 Mouse: click, double-click, drag (pan) and wheel (zoom) work as in the
 browser, also when another window has the focus. Keys in the window (the
-cursor is the pointer, it hovers what it is on):
+cursor is the pointer):
 
     <CR>        click the element under the cursor
-    <Tab>       move to the next element (<S-Tab>: previous)
+    za          expand/collapse the reactor under the cursor
+    o           diagram options (a menu, with |vim.ui.select()|)
+    <Tab>       move to the next reactor (<S-Tab>: previous)
     + -         zoom in/out at the cursor
     H J K L     pan
     =           fit the diagram to the window
-    r           reload the diagram (and send the picture again)
+    r           draw the diagram again (and send the picture again)
     h j k l     float: dock it to the left/bottom/top/right (see below);
                 the arrow keys move the cursor
     m           float: back to the middle
@@ -321,7 +311,7 @@ cursor is the pointer, it hovers what it is on):
     g?          show these keys
 
 The window's buffer has the filetype `lfdiagram`. Clicks are mapped to the
-page using the terminal's cell size; if the terminal does not report it (see
+picture using the terminal's cell size; if the terminal does not report it (see
 |:checkhealth|), set `diagram.cell_size = { width, height }` in pixels.
 
 Images reach the terminal as temporary files when it runs on the same machine

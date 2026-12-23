@@ -1,15 +1,11 @@
 ---@mod lf.diagram.view The diagram inside Neovim (split or float)
 ---
---- The picture is shown in a window with the kitty graphics protocol. It is
---- drawn by one of:
----
---- - the language server (lf.nvim's jar, see lf.diagram.render): it draws the
----   diagram at the window's size, zoomed and moved as asked, and tells what
----   is at a clicked point;
---- - a headless Chrome, with the regular viewer page (one more viewer tab for
----   lf.diagram): its screencast frames are shown, and mouse/keyboard input
----   is replayed as browser input events, so clicking an element behaves
----   exactly as in the browser (selection, jump to code, expand/collapse).
+--- The language server (lf.nvim's jar, see lf.diagram.render) draws the
+--- diagram as a picture at the window's size, zoomed and moved as asked, with
+--- the selected element highlighted; the window shows it with the kitty
+--- graphics protocol. Mouse and keyboard input in the window become requests
+--- to the server: what is at a point (to jump to its code), expand/collapse,
+--- where the reactors are (<Tab>), the synthesis options.
 
 local config = require("lf.config")
 local kitty = require("lf.diagram.kitty")
@@ -17,21 +13,10 @@ local util = require("lf.util")
 
 local M = {}
 
---- Appended to the browser's user agent so lf.diagram can recognise the tab.
-M.UA_TAG = "lf.nvim-embedded"
-
 local FRAME_INTERVAL_MS = 50 -- at most ~20 images per second
 -- Inline images (over SSH) are paced to about this many bytes per ms, so tmux
 -- and the link keep up instead of dropping data.
 local STREAM_BYTES_PER_MS = 1000
--- A page being built shows it half-done (empty, then the diagram before it is
--- fitted): after the page loads, and after each model, the frames are held
--- until one drawn since the model is followed by a pause this long, or for
--- FIRST_WAIT_MS at most (from the load, or from the model). Over a slow link
--- each picture sent takes long to arrive, and delays the ones after it.
-local FIRST_QUIET_MS = 200
-local FIRST_WAIT_MS = 3000
-M._first_wait_ms = FIRST_WAIT_MS -- (tests)
 -- In tmux: how soon after an image update to check that tmux did not drop it
 -- (it does when the terminal falls behind), and the longest wait between
 -- attempts while it keeps doing so.
@@ -40,77 +25,66 @@ local DISCARD_CHECK_MAX_MS = 5000
 -- After a jump from the float: how much of the line, from where the jump
 -- landed, must show beside the float to count as visible.
 local REVEAL_COLS = 20
--- After a resize: when to grab the page at its new size.
-local RESIZE_SNAPSHOT_MS = 150
--- Chrome does not always send a frame of the end result (the diagram fitted):
--- this long after the frames of a model pause, the screencast starts again,
--- which sends the page as it is (to the terminal only if it changed).
-local SETTLE_MS = 1000
-M._settle_ms = SETTLE_MS -- (tests)
--- A closed view keeps its page, so that it opens again at once; but headless
--- Chrome takes ~370 MB, in every Neovim that showed a diagram: it is stopped
--- once the view has been closed this long (the next one starts it again).
-local IDLE_MS = 10 * 60 * 1000
-M._idle_ms = IDLE_MS -- (tests)
--- A load that fails shows Chrome's error page instead of the viewer; it is
--- loaded again this many times, waiting a little longer each time.
-local LOAD_RETRIES = 5
-local LOAD_RETRY_MS = 500
+-- Each zoom step (wheel, + and -) scales by this much; and the limits.
+local ZOOM_STEP = 1.25
+local ZOOM_MIN, ZOOM_MAX = 0.05, 20
+-- After a change sent to the server: wait this long for more before drawing.
+local EDIT_DRAW_MS = 100
 local DEFAULT_CELL = { 8, 16 }
 
--- Runs in the page before its own scripts: settings for the viewer (read by
--- html/src/main.ts), and no page header (the window shows the diagram only).
-local function inject()
-  return ("window.lfNvim = %s;\n"):format(vim.json.encode({ animate = config.diagram.animate == true }))
-    .. [[
-document.addEventListener('DOMContentLoaded', () => {
-  const style = document.createElement('style');
-  style.textContent = '#header{display:none!important}#diagram-container{height:100vh!important}';
-  document.head.appendChild(style);
-});
-]]
-end
-
 local KEYS = {
-  { "<CR>", "click the element under the cursor" },
-  { "<Tab>", "next element" },
-  { "<S-Tab>", "previous element" },
+  { "<CR>", "select the element under the cursor, jump to its code" },
+  { "za", "expand/collapse the reactor under the cursor" },
+  { "o", "diagram options" },
+  { "<Tab>", "next reactor" },
+  { "<S-Tab>", "previous reactor" },
   { "+ / -", "zoom in / out at the cursor" },
   { "H J K L", "pan" },
   { "=", "fit the diagram to the window" },
-  { "r", "reload the diagram (and send the picture again)" },
+  { "r", "draw the diagram again (and send the picture again)" },
   { "h j k l", "float: dock it left/bottom/top/right (arrows move)" },
   { "m", "float: back to the middle" },
   { "<C-w>+ -", "taller / shorter (<C-w>< >: narrower / wider)" },
   { "q", "close the window" },
-  { "mouse", "click, double-click, drag to pan, wheel to zoom" },
+  { "mouse", "click, double-click (expand), drag to pan, wheel to zoom" },
 }
 
+---@class lf.ViewDiagram  what is shown, and how
+---@field client_id integer  the language server that draws it
+---@field uri string  the file whose diagram is shown
+---@field fit boolean  fit the diagram to the window (else zoom, cx, cy)
+---@field zoom? number  pixels per diagram unit
+---@field cx? number  diagram point at the centre of the window
+---@field cy? number
+---@field busy boolean  a picture is being drawn
+---@field again boolean  draw again once it is done
+---@field shown? { width: integer, height: integer }  size of the picture shown
+---@field error? string  why the last picture failed
+---@field drag? { x: number, y: number, cx: number, cy: number }  pan by dragging, from
+---@field select? string  the highlighted element (its key)
+---@field select_at? { uri: string, line: integer, character: integer }  highlight what shows this code
+---@field reveal? boolean  bring the highlighted element into view
+
 local state = {
-  native = nil, ---@type lf.NativeView?  drawn by the language server (no Chrome)
-  chrome = nil, ---@type lf.Chrome?
-  ready = false, -- page loaded
-  load_retries = 0, -- loads that ended on Chrome's error page, in a row
-  url = nil, ---@type string?
+  diagram = nil, ---@type lf.ViewDiagram?
   buf = nil, ---@type integer?
   win = nil, ---@type integer?
   mode = nil, ---@type "split"|"float"|nil
   origin = nil, ---@type integer?  window the view was opened from
   id = nil, ---@type integer?  kitty image id
   grid = nil, ---@type { cols: integer, rows: integer, width: integer, height: integer }?
-  frame = nil, ---@type string?  last screencast frame (base64 PNG)
+  frame = nil, ---@type string?  last picture (base64 PNG)
   sent = nil, ---@type string?  frame and grid last sent to the terminal
   drawn = 0, -- time of the last image update
   cost = 0, -- bytes written for the last image update
   timer = nil, ---@type uv.uv_timer_t?
+  edit_timer = nil, ---@type uv.uv_timer_t?
   filled = nil, ---@type string?  what the buffer holds: "<cols>x<rows>" placeholders or "blank ..."
-  page_model = false, -- the viewer in the page (loading or loaded) got a model
-  first = nil, ---@type { model: boolean, timer: uv.uv_timer_t }?  first picture of a page, pending
   check = nil, ---@type uv.uv_timer_t?
   discarded = nil, ---@type integer?  bytes tmux had dropped when last checked
   check_ms = DISCARD_CHECK_MS,
   clients = nil, ---@type table<string, true>?  tmux clients last seen
-  pressed = nil, ---@type { count: integer, moved: boolean }?
+  pressed = nil, ---@type { count: integer, moved: boolean, row: integer, col: integer }?
   clicked_at = nil, ---@type integer?  time of the last mouse click (ns)
   double_at = nil, ---@type integer?  time of the last double-click (ns)
   dragged_at = nil, ---@type integer?  time of the last mouse drag (ns)
@@ -134,8 +108,9 @@ function M.is_visible()
   return on_this_tab()
 end
 
+--- Whether a diagram is shown, or hidden and ready to show again.
 function M.is_running()
-  return state.chrome ~= nil
+  return state.diagram ~= nil
 end
 
 ---@return integer? win
@@ -156,7 +131,7 @@ end
 -- Image
 ---------------------------------------------------------------------------
 
-local draw, watch_discards, check_clients, native_render, to_page
+local draw, watch_discards, check_clients, redraw, to_page
 local ns = vim.api.nvim_create_namespace("lf.diagram.view")
 
 local function set_highlight()
@@ -311,287 +286,262 @@ local function schedule_draw()
   end
 end
 
-local snapshot
-
---- Have Chrome send the page again once its frames pause (see SETTLE_MS).
-local function settle()
-  state.settle = state.settle or assert(vim.uv.new_timer())
-  state.settle:start(
-    M._settle_ms,
-    0,
-    vim.schedule_wrap(function()
-      if valid_win() and state.chrome and state.ready then
-        -- (a new screencast starts with a frame of the page; a screenshot
-        -- is encoded differently, so the terminal would get it again)
-        state.chrome:send("Page.stopScreencast")
-        state.chrome:send("Page.startScreencast", { format = "png" })
-      end
-    end)
-  )
-end
-
---- Stop holding the frames and draw the page: the last frame, or a fresh
---- screenshot if none came since the model (Chrome does not always send one).
-local function first_done()
-  local f = state.first
-  if not f then
-    return
-  end
-  state.first = nil
-  f.timer:stop()
-  f.timer:close()
-  if f.model then
-    settle()
-    if not f.fresh then
-      return snapshot()
-    end
-  end
-  schedule_draw()
-end
-
---- Once the model is there: draw when the frames pause.
-local function first_quiet()
-  local f = state.first
-  if f and f.model then
-    f.timer:start(FIRST_QUIET_MS, 0, vim.schedule_wrap(first_done))
-  end
-end
-
---- Hold the frames of a page being built (see FIRST_QUIET_MS).
----@param model boolean the viewer has its model
-local function hold(model)
-  local old = state.first
-  if old then
-    old.timer:stop()
-    old.timer:close()
-  end
-  local f = { model = model, fresh = false, timer = assert(vim.uv.new_timer()) }
-  state.first = f
-  first_quiet()
-  vim.defer_fn(function()
-    if state.first == f then
-      first_done()
-    end
-  end, M._first_wait_ms)
-end
-
-local function new_frame(data)
-  state.frame = data
-  if state.settle and state.settle:is_active() then
-    settle() -- (still changing: wait for the pause)
-  end
-  local f = state.first
-  if f then
-    if f.model then -- (a frame drawn since the model came: wait for a pause)
-      f.fresh = true
-      first_quiet()
-    end
-    return
-  end
-  schedule_draw()
-end
-
---- The viewer in the page got a model (called by lf.diagram): a new page, or
---- one that comes late (the language server was still starting), or a change.
-function M.on_model()
-  state.page_model = true
-  if state.first or (state.ready and valid_win()) then
-    hold(true)
-  end
-end
-
---- Grab the current page immediately (screencast only sends frames on changes).
-function snapshot()
-  if state.chrome and state.ready then
-    state.chrome:send("Page.captureScreenshot", { format = "png" }, function(_, res)
-      if res and res.data then
-        new_frame(res.data)
-      end
-    end)
-  end
-end
-
-local function on_event(method, params)
-  if method == "Page.screencastFrame" then
-    if state.chrome then
-      state.chrome:send("Page.screencastFrameAck", { sessionId = params.sessionId })
-    end
-    -- frames of the half-loaded page (header, "Loading…") are not worth sending
-    if state.ready then
-      new_frame(params.data)
-    end
-  elseif method == "Page.loadEventFired" then
-    -- Chrome aborts a load when network interfaces come and go (containers,
-    -- VPNs: ERR_NETWORK_CHANGED), even from 127.0.0.1, and shows its error
-    -- page: load the viewer again.
-    local chrome = state.chrome
-    if not chrome then
-      return
-    end
-    chrome:send("Runtime.evaluate", { expression = "location.protocol", returnByValue = true }, function(_, res)
-      if chrome ~= state.chrome then
-        return
-      end
-      if res and res.result and res.result.value == "chrome-error:" then
-        state.ready = false
-        state.load_retries = (state.load_retries or 0) + 1
-        if state.load_retries <= LOAD_RETRIES and state.url then
-          vim.defer_fn(function()
-            if chrome == state.chrome then
-              state.page_model = false
-              chrome:send("Page.navigate", { url = state.url })
-            end
-          end, LOAD_RETRY_MS * state.load_retries)
-        end
-        return
-      end
-      state.load_retries = 0
-      state.ready = true
-      hold(state.page_model) -- (the model can come before the load is handled here)
-      snapshot()
-    end)
-  end
-end
-
 ---------------------------------------------------------------------------
--- Drawn by the language server
+-- Drawing (by the language server)
 ---------------------------------------------------------------------------
 
----@class lf.NativeView
----@field client_id integer
----@field uri string  the file whose diagram is shown
----@field fit boolean  fit the diagram to the window (else zoom, cx, cy)
----@field zoom? number  pixels per diagram unit
----@field cx? number  diagram point at the centre of the window
----@field cy? number
----@field busy boolean  a picture is being drawn
----@field again boolean  draw again once it is done
----@field shown? { width: integer, height: integer }  size of the picture shown
----@field error? string  why the last picture failed
----@field drag? { x: number, y: number, cx: number, cy: number }  pan by dragging, from
+local request_picture
 
--- Each zoom step (wheel, + and -) scales by this much; and the limits.
-local ZOOM_STEP = 1.25
-local ZOOM_MIN, ZOOM_MAX = 0.05, 20
--- After a change sent to the server: wait this long for more before drawing.
-local NATIVE_EDIT_MS = 100
-
-local native_request
-
-local function native_client()
-  local n = state.native
-  return n and vim.lsp.get_client_by_id(n.client_id)
+local function lsp_client()
+  local d = state.diagram
+  return d and vim.lsp.get_client_by_id(d.client_id)
 end
 
 --- Have the language server draw the diagram at the window's size. One
 --- request at a time: what changes meanwhile is drawn once it answers.
-function native_render()
-  local n, g = state.native, state.grid
-  if not (n and g and valid_win()) then
+function redraw()
+  local d, g = state.diagram, state.grid
+  if not (d and g and valid_win()) then
     return
   end
-  if n.busy then
-    n.again = true
+  if d.busy then
+    d.again = true
     return
   end
-  local client = native_client()
+  local client = lsp_client()
   if not client then
     return
   end
-  n.busy, n.again = true, false
-  local params = { uri = n.uri, width = g.width, height = g.height }
-  if not n.fit and n.zoom then
-    params.zoom, params.cx, params.cy = n.zoom, n.cx, n.cy
+  d.busy, d.again = true, false
+  local params = { uri = d.uri, width = g.width, height = g.height }
+  if not d.fit and d.zoom then
+    params.zoom, params.cx, params.cy = d.zoom, d.cx, d.cy
   end
+  params.select, params.selectAt = d.select, d.select_at
   -- (not at once: this can run inside vim.on_key, where LSP autocommands cannot)
   vim.schedule(function()
-    native_request(n, client, params)
+    request_picture(d, client, params)
   end)
 end
 
----@param n lf.NativeView
-function native_request(n, client, params)
+---@param d lf.ViewDiagram
+function request_picture(d, client, params)
   require("lf.diagram.render").render(client, params, function(err, r)
-    if state.native ~= n then -- (stopped, or another server meanwhile)
+    if state.diagram ~= d then -- (stopped, or another server meanwhile)
       return
     end
-    n.busy = false
+    d.busy = false
     if err or not r then
       -- (the last picture stays: a file being edited often has none for a while)
-      if not state.frame and err ~= n.error then
+      if not state.frame and err ~= d.error then
         util.warn("Diagram: " .. tostring(err))
       end
-      n.error = err
+      d.error = err
     else
-      n.error = nil
-      if n.fit then -- (else the view asked for is newer than this answer's)
-        n.zoom, n.cx, n.cy = r.zoom, r.cx, r.cy
+      d.error = nil
+      if d.fit then -- (else the view asked for is newer than this answer's)
+        d.zoom, d.cx, d.cy = r.zoom, r.cx, r.cy
       end
-      n.shown = { width = r.width, height = r.height }
-      new_frame(r.png)
+      d.shown = { width = r.width, height = r.height }
+      local selected = r.selected ~= vim.NIL and r.selected or nil
+      if params.selectAt == nil or d.select_at == params.selectAt then
+        d.select, d.select_at = selected, nil
+      end
+      local box = r.selectedBox ~= vim.NIL and r.selectedBox or nil
+      local outside = box
+        and (box[1] < 0 or box[2] < 0 or box[1] + box[3] > r.width or box[2] + box[4] > r.height)
+      if d.reveal and params.selectAt and not d.select_at then
+        d.reveal = nil
+        -- (fitted, the whole diagram shows; else move to the element if it is not in view)
+        if outside and not d.fit then
+          d.cx = r.cx + (box[1] + box[3] / 2 - r.width / 2) / r.zoom
+          d.cy = r.cy + (box[2] + box[4] / 2 - r.height / 2) / r.zoom
+          d.again = true -- (and skip this picture)
+        else
+          state.frame = r.png
+          schedule_draw()
+        end
+      else
+        state.frame = r.png
+        schedule_draw()
+      end
     end
-    if n.again then
-      native_render()
+    if d.again then
+      redraw()
     end
   end)
 end
 
-local function native_later()
-  state.native_timer = state.native_timer or assert(vim.uv.new_timer())
-  state.native_timer:start(NATIVE_EDIT_MS, 0, vim.schedule_wrap(native_render))
+local function redraw_later()
+  state.edit_timer = state.edit_timer or assert(vim.uv.new_timer())
+  state.edit_timer:start(EDIT_DRAW_MS, 0, vim.schedule_wrap(redraw))
 end
 
---- The diagram point at the centre of a window cell.
-local function native_point(row, col)
-  local n, g = state.native, state.grid
+--- The diagram point at the centre of a window cell, and its pixel.
+local function diagram_point(row, col)
+  local d, g = state.diagram, state.grid
   local x, y = to_page(row, col)
-  return n.cx + (x - g.width / 2) / n.zoom, n.cy + (y - g.height / 2) / n.zoom, x, y
+  return d.cx + (x - g.width / 2) / d.zoom, d.cy + (y - g.height / 2) / d.zoom, x, y
+end
+
+--- The pixel of the picture shown at the centre of a cell.
+local function picture_pixel(row, col)
+  local d, g = state.diagram, state.grid
+  local x, y = to_page(row, col)
+  -- (the picture may not have the window's size yet, just after a resize)
+  return x * d.shown.width / g.width, y * d.shown.height / g.height
 end
 
 --- Zoom by `factor`, keeping what is at the cell where it is.
-local function native_zoom(row, col, factor)
-  local n, g = state.native, state.grid
-  if not (n and n.zoom and g) then
+local function zoom_at(row, col, factor)
+  local d, g = state.diagram, state.grid
+  if not (d and d.zoom and g) then
     return
   end
-  local px, py, x, y = native_point(row, col)
-  local z = math.max(ZOOM_MIN, math.min(ZOOM_MAX, n.zoom * factor))
-  n.fit, n.zoom = false, z
-  n.cx, n.cy = px - (x - g.width / 2) / z, py - (y - g.height / 2) / z
-  native_render()
+  local px, py, x, y = diagram_point(row, col)
+  local z = math.max(ZOOM_MIN, math.min(ZOOM_MAX, d.zoom * factor))
+  d.fit, d.zoom = false, z
+  d.cx, d.cy = px - (x - g.width / 2) / z, py - (y - g.height / 2) / z
+  redraw()
 end
 
 --- Move the view by a fraction of the window.
-local function native_pan(fx, fy)
-  local n, g = state.native, state.grid
-  if not (n and n.zoom and g) then
+local function pan(fx, fy)
+  local d, g = state.diagram, state.grid
+  if not (d and d.zoom and g) then
     return
   end
-  n.fit = false
-  n.cx, n.cy = n.cx + fx * g.width / 4 / n.zoom, n.cy + fy * g.height / 4 / n.zoom
-  native_render()
+  d.fit = false
+  d.cx, d.cy = d.cx + fx * g.width / 4 / d.zoom, d.cy + fy * g.height / 4 / d.zoom
+  redraw()
 end
 
-local function native_fit()
-  if state.native then
-    state.native.fit = true
-    native_render()
+local function fit()
+  if state.diagram then
+    state.diagram.fit = true
+    redraw()
   end
 end
 
---- Jump to the source of what is at a cell.
-local function native_click(row, col)
-  local n, g, client = state.native, state.grid, native_client()
-  if not (n and g and n.shown and client) then
+--- Select what is at a cell and jump to its source.
+local function click_at(row, col)
+  local d, client = state.diagram, lsp_client()
+  if not (d and state.grid and d.shown and client) then
     return
   end
-  local x, y = to_page(row, col)
-  -- (the picture may not have the window's size yet, just after a resize)
-  x, y = x * n.shown.width / g.width, y * n.shown.height / g.height
-  vim.schedule(function() -- (see native_render)
-    require("lf.diagram.render").locate(client, n.uri, x, y, function(r)
-      if r and state.native == n then
+  local x, y = picture_pixel(row, col)
+  vim.schedule(function() -- (see redraw)
+    require("lf.diagram.render").locate(client, d.uri, x, y, function(r)
+      if state.diagram ~= d then
+        return
+      end
+      if (r and r.key) ~= d.select then
+        d.select, d.select_at = r and r.key or nil, nil
+        redraw()
+      end
+      if r then
         require("lf.diagram").on_open_in_editor({ location = { uri = r.uri, range = r.range } })
+      end
+    end)
+  end)
+end
+
+--- Expand or collapse the reactor at a cell.
+local function toggle_at(row, col)
+  local d, client = state.diagram, lsp_client()
+  if not (d and state.grid and d.shown and client) then
+    return
+  end
+  local x, y = picture_pixel(row, col)
+  vim.schedule(function()
+    require("lf.diagram.render").toggle(client, d.uri, x, y, function(done)
+      if done and state.diagram == d then
+        redraw()
+      end
+    end)
+  end)
+end
+
+--- The reactors shown, as rectangles of the window (left, top, width, height in pixels).
+---@param cb fun(rects: number[][])
+local function reactor_rects(cb)
+  local d, g, client = state.diagram, state.grid, lsp_client()
+  if not (d and g and d.shown and client) then
+    return cb({})
+  end
+  require("lf.diagram.render").elements(client, d.uri, function(els)
+    local sx, sy = g.width / d.shown.width, g.height / d.shown.height
+    cb(vim.tbl_map(function(e)
+      return { e.box[1] * sx, e.box[2] * sy, e.box[3] * sx, e.box[4] * sy }
+    end, els))
+  end)
+end
+
+--- Pick a synthesis option to change (as in the browser viewer's sidebar).
+local function options_menu()
+  local d, client = state.diagram, lsp_client()
+  if not (d and client) then
+    return
+  end
+  local R = require("lf.diagram.render")
+  R.options(client, function(opts)
+    local names, items = {}, {}
+    for _, o in ipairs(opts) do
+      names[o.id] = o.name
+    end
+    for _, o in ipairs(opts) do
+      if o.type == "check" or o.type == "choice" or o.type == "range" then
+        local where = o.category and o.category ~= vim.NIL and names[o.category]
+        local label = (where and (where .. " › ") or "") .. o.name
+        if o.type == "check" then
+          label = (o.value == true and "[x] " or "[ ] ") .. label
+        else
+          label = "    " .. label .. ": " .. tostring(o.value)
+        end
+        items[#items + 1] = { label = label, option = o }
+      end
+    end
+    if #items == 0 then
+      return util.notify("No diagram options yet (draw a diagram first).")
+    end
+    local function set(o, value)
+      R.set_option(client, o.id, value, function(ok)
+        if not ok then
+          return util.warn(("Diagram option %q: %s is not a valid value."):format(o.name, tostring(value)))
+        end
+        if state.diagram == d then
+          redraw()
+        end
+      end)
+    end
+    vim.ui.select(items, {
+      prompt = "Diagram options",
+      format_item = function(it)
+        return it.label
+      end,
+    }, function(it)
+      if not it then
+        return
+      end
+      local o = it.option
+      if o.type == "check" then
+        set(o, not o.value)
+      elseif o.type == "choice" then
+        vim.ui.select(o.values, { prompt = o.name }, function(v)
+          if v then
+            set(o, v)
+          end
+        end)
+      else
+        local range = (o.min and o.max) and (" (%s to %s)"):format(o.min, o.max) or ""
+        vim.ui.input({ prompt = o.name .. range .. ": ", default = tostring(o.value) }, function(text)
+          local v = tonumber(text or "")
+          if v and (not o.min or v >= o.min) and (not o.max or v <= o.max) then
+            set(o, v)
+          elseif text and text ~= "" then
+            util.warn(("Diagram option %q: a number%s, please."):format(o.name, range))
+          end
+        end)
       end
     end)
   end)
@@ -610,7 +560,7 @@ local function cell_size()
   return c[1], c[2]
 end
 
---- Fit the placeholders and the page to the window size.
+--- Fit the placeholders and the picture to the window size.
 ---@param force? boolean
 local function layout(force)
   if not valid_win() then
@@ -627,22 +577,14 @@ local function layout(force)
     state.filled = nil
   end
   state.grid = { cols = cols, rows = rows, width = cols * cw, height = rows * ch }
-  draw() -- the old frame, scaled, until the page repaints
+  draw() -- the old picture, scaled, until the new one comes
   if not state.filled then
     fill(true) -- (no picture yet)
   end
   vim.api.nvim_win_call(state.win, function()
     vim.fn.winrestview({ topline = 1, leftcol = 0 })
   end)
-  if state.native then
-    native_render()
-  elseif state.chrome then
-    -- The screencast does not always send a frame for a new size alone: take
-    -- one once the page has had a moment to lay itself out again.
-    state.chrome:resize({ width = state.grid.width, height = state.grid.height }, function()
-      vim.defer_fn(snapshot, RESIZE_SNAPSHOT_MS)
-    end)
-  end
+  redraw()
 end
 
 local function float_config()
@@ -734,7 +676,7 @@ end
 -- Input
 ---------------------------------------------------------------------------
 
---- Page coordinates of the centre of a window cell (0-based).
+--- Picture coordinates of the centre of a window cell (0-based).
 function to_page(row, col)
   local g = state.grid
   return (col + 0.5) * g.width / g.cols, (row + 0.5) * g.height / g.rows
@@ -761,39 +703,40 @@ local function mouse_cell()
   return row, col
 end
 
-local function mouse_event(kind, row, col, extra)
-  if not (state.chrome and state.ready and state.grid) then
-    return
-  end
-  local x, y = to_page(row, col)
-  state.chrome:send("Input.dispatchMouseEvent", vim.tbl_extend("force", { type = kind, x = x, y = y }, extra or {}))
-end
-
 local function press(row, col, count)
   state.pressed = { count = count, moved = false, row = row, col = col }
-  local n = state.native
-  if n then
-    if n.zoom then
-      local x, y = to_page(row, col)
-      n.drag = { x = x, y = y, cx = n.cx, cy = n.cy }
-    end
-    return
+  local d = state.diagram
+  if d and d.zoom then
+    local x, y = to_page(row, col)
+    d.drag = { x = x, y = y, cx = d.cx, cy = d.cy }
   end
-  mouse_event("mouseMoved", row, col)
-  mouse_event("mousePressed", row, col, { button = "left", buttons = 1, clickCount = count })
 end
 
+--- A click selects (and jumps to the code), a double-click expands or
+--- collapses, as in the browser viewer; the end of a drag does nothing.
 local function release(row, col)
   local p = state.pressed
   state.pressed = nil
-  if state.native then
-    state.native.drag = nil
-    if p and not p.moved and p.count == 1 then
-      native_click(row, col)
-    end
-    return
+  if state.diagram then
+    state.diagram.drag = nil
   end
-  mouse_event("mouseReleased", row, col, { button = "left", buttons = 0, clickCount = p and p.count or 1 })
+  if p and not p.moved then
+    if p.count == 1 then
+      click_at(row, col)
+    else
+      toggle_at(row, col)
+    end
+  end
+end
+
+local function drag(row, col)
+  local d = state.diagram
+  if d and d.drag then
+    local x, y = to_page(row, col)
+    d.fit = false
+    d.cx, d.cy = d.drag.cx - (x - d.drag.x) / d.zoom, d.drag.cy - (y - d.drag.y) / d.zoom
+    redraw()
+  end
 end
 
 local function click(row, col)
@@ -801,67 +744,11 @@ local function click(row, col)
   release(row, col)
 end
 
-local function wheel(row, col, dy, dx, alt)
-  if state.native then
-    return native_zoom(row, col, dy < 0 and ZOOM_STEP or 1 / ZOOM_STEP)
-  end
-  mouse_event("mouseWheel", row, col, { deltaX = dx or 0, deltaY = dy, modifiers = alt and 1 or 0 })
-end
-
---- Evaluate JavaScript in the page; `cb` gets the value.
-local function evaluate(expr, cb)
-  if not (state.chrome and state.ready) then
-    return
-  end
-  state.chrome:send("Runtime.evaluate", { expression = expr, returnByValue = true }, function(_, res)
-    cb(res and res.result and res.result.value)
-  end)
-end
-
---- Pan by a fraction of the window (Alt+wheel scrolls the Sprotty viewport,
---- in diagram units, so divide by the zoom level).
-local function pan(fx, fy)
-  if state.native then
-    return native_pan(fx, fy)
-  end
-  evaluate(
-    [[(() => { const g = document.querySelector('#diagram-container svg > g');
-      const m = /scale\(([-\d.e]+)/.exec(g && g.getAttribute('transform') || ''); return m ? +m[1] : 1; })()]],
-    function(zoom)
-      zoom = (type(zoom) == "number" and zoom > 0) and zoom or 1
-      local g = state.grid
-      if not g then -- stopped meanwhile
-        return
-      end
-      local row, col = math.floor(g.rows / 2), math.floor(g.cols / 2)
-      wheel(row, col, fy * g.height / 4 / zoom, fx * g.width / 4 / zoom, true)
-    end
-  )
-end
-
---- Visible diagram nodes in reading order, as window cells.
-local NODES_JS = [[
-(() => {
-  const out = [];
-  for (const g of document.querySelectorAll('#diagram-container svg g[id^="diagram-container_"]')) {
-    const id = g.id.slice('diagram-container_'.length);
-    const last = id.split('$').pop();
-    if (!/^N/.test(last) || id.split('$N').length < 3) continue;
-    const r = g.getBoundingClientRect();
-    if (r.width < 2 || r.height < 2 || r.right < 0 || r.bottom < 0 || r.left > innerWidth || r.top > innerHeight) continue;
-    out.push([r.left, r.top, r.width, r.height]);
-  }
-  return out;
-})()]]
-
---- Move the cursor to the next/previous diagram node.
+--- Move the cursor to the next/previous reactor.
 ---@param dir 1|-1
 local function cycle(dir)
-  if state.native then
-    return util.notify("Moving between elements needs the Chrome view (diagram.renderer = \"chrome\").")
-  end
-  evaluate(NODES_JS, function(rects)
-    if type(rects) ~= "table" or #rects == 0 or not M.is_current() then
+  reactor_rects(function(rects)
+    if #rects == 0 or not M.is_current() then
       return
     end
     local g = state.grid
@@ -894,11 +781,6 @@ local function cycle(dir)
   end)
 end
 
---- Send a Sprotty action to the page (through the viewer WebSocket).
-local function page_action(action)
-  require("lf.diagram").send_to_embedded(action)
-end
-
 local on_key
 
 function M._set_keymaps(buf)
@@ -913,10 +795,10 @@ function M._set_keymaps(buf)
     end
   end
 
-  -- The mouse goes to the page (see on_key). Multi-clicks are mapped here so
-  -- that global mappings of other plugins (vim-matchup maps <2-LeftMouse>)
-  -- do not act on this buffer; a mapped key no longer reaches on_key on its
-  -- own, so the mapping hands it over.
+  -- The mouse is handled in on_key. Multi-clicks are mapped here so that
+  -- global mappings of other plugins (vim-matchup maps <2-LeftMouse>) do not
+  -- act on this buffer; a mapped key no longer reaches on_key on its own, so
+  -- the mapping hands it over.
   for n = 2, 4 do
     local lhs = ("<%d-LeftMouse>"):format(n)
     map(lhs, function()
@@ -926,6 +808,8 @@ function M._set_keymaps(buf)
 
   -- Keyboard: the cursor is the pointer.
   map("<CR>", at_cursor(click))
+  map("za", at_cursor(toggle_at))
+  map("o", options_menu)
   map("<Tab>", function()
     cycle(1)
   end)
@@ -935,13 +819,13 @@ function M._set_keymaps(buf)
   map(
     "+",
     at_cursor(function(r, c)
-      wheel(r, c, -60)
+      zoom_at(r, c, ZOOM_STEP)
     end)
   )
   map(
     "-",
     at_cursor(function(r, c)
-      wheel(r, c, 60)
+      zoom_at(r, c, 1 / ZOOM_STEP)
     end)
   )
   map("H", function()
@@ -956,19 +840,10 @@ function M._set_keymaps(buf)
   map("J", function()
     pan(0, 1)
   end)
-  map("=", function()
-    if state.native then
-      return native_fit()
-    end
-    -- "$root" is KLighD's top node (empty ids would fit the selection only)
-    page_action({ kind = "fit", elementIds = { "$root" }, animate = true, padding = 20 })
-  end)
+  map("=", fit)
   map("r", function()
     resend() -- (also what to do if the terminal lost the picture)
-    if state.native then
-      return native_render()
-    end
-    page_action({ kind = "lf/refresh" })
+    redraw()
   end)
   -- In the float, h j k l dock it to that side and m centres it (the arrow
   -- keys move the cursor); in the split they move the cursor as usual.
@@ -1014,9 +889,9 @@ end
 local on_key_ns = vim.api.nvim_create_namespace("lf.diagram.view.mouse")
 local MOUSE ---@type table<string, string>
 
---- Mouse events over the view (whichever window is current) are replayed in
---- the page. Clicks still reach Neovim (focus, cursor); drags, wheel and
---- double-clicks are consumed so they don't select or scroll in the buffer.
+--- Mouse events over the view (whichever window is current). Clicks still
+--- reach Neovim (focus, cursor); drags, wheel and double-clicks are consumed
+--- so they don't select or scroll in the buffer.
 ---@param key string
 ---@param typed string
 function on_key(key, typed)
@@ -1055,8 +930,7 @@ function on_key(key, typed)
   end
   -- A release after a drag is consumed too: Neovim would start Visual mode.
   local consume = kind ~= "press" and not (kind == "release" and not p.moved)
-  -- (only writes to the browser pipe: fine inside on_key; requests to the
-  -- language server are sent after it)
+  -- (requests to the language server are sent after on_key returns)
   if kind == "press" then
     state.clicked_at = vim.uv.hrtime()
     press(row, col, 1)
@@ -1066,19 +940,11 @@ function on_key(key, typed)
   elseif kind == "drag" then
     p.moved, p.row, p.col = true, row, col
     state.dragged_at = vim.uv.hrtime()
-    local n = state.native
-    if n and n.drag then
-      local x, y = to_page(row, col)
-      n.fit = false
-      n.cx, n.cy = n.drag.cx - (x - n.drag.x) / n.zoom, n.drag.cy - (y - n.drag.y) / n.zoom
-      native_render()
-    else
-      mouse_event("mouseMoved", row, col, { button = "left", buttons = 1 })
-    end
+    drag(row, col)
   elseif kind == "release" then
     release(row, col)
   else
-    wheel(row, col, kind == "zoom_in" and -60 or 60)
+    zoom_at(row, col, kind == "zoom_in" and ZOOM_STEP or 1 / ZOOM_STEP)
   end
   if consume then
     return ""
@@ -1136,15 +1002,6 @@ local function setup_autocmds()
       end
     end,
   })
-  vim.api.nvim_create_autocmd("CursorMoved", {
-    group = augroup,
-    buffer = state.buf,
-    callback = function()
-      if M.is_current() and not state.pressed then
-        mouse_event("mouseMoved", cursor_cell()) -- hover feedback
-      end
-    end,
-  })
   vim.api.nvim_create_autocmd("WinClosed", {
     group = augroup,
     callback = function(ev)
@@ -1153,20 +1010,20 @@ local function setup_autocmds()
       end
     end,
   })
-  -- A server that draws the diagram draws it again after changes (of any
-  -- file: an imported reactor changes the diagram too).
+  -- After changes the diagram is drawn again (changes of any file: an
+  -- imported reactor changes the diagram too).
   vim.api.nvim_create_autocmd("LspNotify", {
     group = augroup,
     callback = function(ev)
-      local n, d = state.native, ev.data
+      local d, data = state.diagram, ev.data
       if
-        n
-        and d
-        and d.client_id == n.client_id
-        and (d.method == "textDocument/didChange" or d.method == "textDocument/didSave")
+        d
+        and data
+        and data.client_id == d.client_id
+        and (data.method == "textDocument/didChange" or data.method == "textDocument/didSave")
         and on_this_tab()
       then
-        native_later()
+        redraw_later()
       end
     end,
   })
@@ -1175,16 +1032,13 @@ local function setup_autocmds()
     group = augroup,
     callback = function()
       if on_this_tab() then
-        draw(true) -- frames that came while away; the screen was redrawn
+        draw(true) -- a picture that came while away; the screen was redrawn
       end
     end,
   })
   vim.api.nvim_create_autocmd("VimLeavePre", {
     group = augroup,
     callback = function()
-      if state.chrome then
-        state.chrome:kill()
-      end
       kitty.cleanup()
     end,
   })
@@ -1210,55 +1064,14 @@ local function open_window(mode)
   end
 end
 
-local function start_chrome(url, cb)
-  -- A browser that was replaced (or stopped) may still be exiting or
-  -- answering: only the current one changes the state.
-  local chrome, err
-  chrome, err = require("lf.diagram.chrome").launch({
-    on_event = function(method, params)
-      if state.chrome == chrome then
-        on_event(method, params)
-      end
-    end,
-    on_exit = function()
-      if state.chrome == chrome then
-        state.chrome, state.ready = nil, false
-      end
-    end,
-  })
-  if not chrome then
-    return cb(err)
-  end
-  state.chrome, state.url, state.ready = chrome, url, false
-  chrome:send("Browser.getVersion", nil, function(_, ver)
-    if state.chrome ~= chrome or not state.grid then
-      return cb()
-    end
-    state.page_model = false
-    chrome:open(url, {
-      size = { width = state.grid.width, height = state.grid.height },
-      inject = inject(),
-      user_agent = (ver and ver.userAgent or "Mozilla/5.0") .. " " .. M.UA_TAG,
-    }, function(open_err)
-      if state.chrome ~= chrome then
-        return cb()
-      end
-      if open_err then
-        return cb(open_err)
-      end
-      if valid_win() then -- (not if hidden meanwhile)
-        chrome:send("Page.startScreencast", { format = "png" })
-      end
-      cb()
-    end)
-  end, true)
-end
-
---- Show the diagram served at `url` in a split or float.
+--- Show the diagram of `uri`, drawn by the language server, in a split or
+--- float (see lf.diagram.render).
 ---@param mode "split"|"float"
----@param url string
+---@param client_id integer
+---@param uri string
+---@param select_at? { line: integer, character: integer }  highlight what shows this code
 ---@param cb? fun(err?: string)
-function M.show(mode, url, cb)
+function M.show(mode, client_id, uri, select_at, cb)
   cb = cb or function(err)
     if err then
       util.error("Diagram view: " .. err)
@@ -1267,6 +1080,20 @@ function M.show(mode, url, cb)
   local ok, why = kitty.detect()
   if not ok then
     return cb(why)
+  end
+  local d = state.diagram
+  if not d or d.client_id ~= client_id then
+    if d then
+      state.frame = nil
+    end
+    d = { client_id = client_id, uri = uri, fit = true, busy = false, again = false }
+    state.diagram = d
+  elseif d.uri ~= uri then
+    d.uri, d.fit, d.select = uri, true, nil
+  end
+  if select_at then
+    d.select_at = { uri = uri, line = select_at.line, character = select_at.character }
+    d.select, d.reveal = nil, true
   end
   if valid_win() then
     if state.mode == mode and on_this_tab() then
@@ -1274,135 +1101,68 @@ function M.show(mode, url, cb)
         vim.api.nvim_set_current_win(state.win)
       end
       resend() -- (in case the terminal lost it: opening again repaints)
+      redraw()
       return cb()
     end
     M.hide() -- another display, or in another tab page: reopen here
-  end
-  if state.idle then
-    state.idle:stop()
   end
   state.id = state.id or kitty.new_id()
   state.discarded = kitty.tmux_discarded()
   state.check_ms = DISCARD_CHECK_MS
   check_clients() -- (the terminals that will have the picture)
-  if state.native then -- (drawn by the server until now)
-    state.native, state.frame = nil, nil
-  end
   -- (no set_highlight() yet: draw() sets it with the first picture, and
   -- changing a highlight before makes Neovim redraw the whole screen)
-  open_window(mode)
-  setup_autocmds()
-  if state.chrome and state.url == url then
-    state.chrome:send("Page.startScreencast", { format = "png" })
-    snapshot()
-    return cb()
-  end
-  if state.chrome then
-    state.chrome:close()
-    state.chrome = nil
-  end
-  start_chrome(url, cb)
-end
-
---- Show the diagram of `uri`, drawn by the language server, in a split or
---- float (see lf.diagram.render).
----@param mode "split"|"float"
----@param client_id integer
----@param uri string
----@param cb? fun(err?: string)
-function M.show_native(mode, client_id, uri, cb)
-  cb = cb or function(err)
-    if err then
-      util.error("Diagram view: " .. err)
-    end
-  end
-  local ok, why = kitty.detect()
-  if not ok then
-    return cb(why)
-  end
-  local n = state.native
-  if not n or n.client_id ~= client_id then
-    if n then
-      state.frame = nil
-    end
-    n = { client_id = client_id, uri = uri, fit = true, busy = false, again = false }
-    state.native = n
-  elseif n.uri ~= uri then
-    n.uri, n.fit = uri, true
-  end
-  if state.chrome then -- (drawn by Chrome until now: not needed any more)
-    state.chrome:close()
-    state.chrome, state.ready, state.frame = nil, false, nil
-  end
-  if valid_win() then
-    if state.mode == mode and on_this_tab() then
-      if mode == "float" then
-        vim.api.nvim_set_current_win(state.win)
-      end
-      resend()
-      native_render()
-      return cb()
-    end
-    M.hide()
-  end
-  if state.idle then
-    state.idle:stop()
-  end
-  state.id = state.id or kitty.new_id()
-  state.discarded = kitty.tmux_discarded()
-  state.check_ms = DISCARD_CHECK_MS
-  check_clients()
   open_window(mode) -- (draws: see layout)
   setup_autocmds()
   draw(true) -- the last picture until the new one comes
   cb()
 end
 
---- Whether the view is drawn by the language server.
-function M.is_native()
-  return state.native ~= nil
-end
-
 --- Show the diagram of another file (it follows the current LF buffer).
 ---@param uri string
 function M.set_uri(uri)
-  local n = state.native
-  if n and n.uri ~= uri then
-    n.uri, n.fit, n.error = uri, true, nil
-    native_render()
+  local d = state.diagram
+  if d and d.uri ~= uri then
+    d.uri, d.fit, d.error, d.select, d.select_at = uri, true, nil, nil, nil
+    redraw()
+  end
+end
+
+--- Highlight what shows the code at a position (the code cursor).
+---@param uri string  the file of the code
+---@param pos { line: integer, character: integer }
+function M.select_at(uri, pos)
+  local d = state.diagram
+  if d and on_this_tab() then
+    d.select_at = { uri = uri, line = pos.line, character = pos.character }
+    d.select, d.reveal = nil, true
+    redraw()
   end
 end
 
 --- A language server attached (e.g. after :LFRestart): draw with it.
 ---@param client vim.lsp.Client
 function M.on_lsp_attach(client)
-  local n = state.native
-  if not n or n.client_id == client.id then
+  local d = state.diagram
+  if not d or d.client_id == client.id then
     return
   end
   require("lf.diagram.render").supported(client, function(yes)
-    if state.native ~= n then
+    if state.diagram ~= d then
       return
     end
     if yes then
-      n.client_id, n.busy, n.again = client.id, false, false
-      return native_render()
+      d.client_id, d.busy, d.again = client.id, false, false
+      return redraw()
     end
     M.stop()
-    util.warn("This language server does not draw diagrams: run :LFDiagram again to use Chrome.")
+    util.warn("This language server does not draw diagrams (only lf.nvim's jar does: :LFLspInstall).")
   end)
 end
 
---- Close the window, keeping the page alive for the next :LFDiagram.
+--- Close the window, keeping what it showed for the next :LFDiagram.
 function M.hide()
-  if state.pressed and not state.native then
-    -- e.g. the float closed on mouse-down (Sprotty selects on press)
-    release(state.pressed.row, state.pressed.col)
-  end
   state.pressed = nil
-  if state.chrome then
-    state.chrome:send("Page.stopScreencast")
-  end
   if valid_win() then
     state.closing = true
     local win = state.win
@@ -1410,58 +1170,28 @@ function M.hide()
     state.closing = false
   end
   state.win = nil
-  if state.timer then
-    state.timer:stop()
+  for _, name in ipairs({ "timer", "edit_timer", "check" }) do
+    if state[name] then
+      state[name]:stop()
+    end
   end
-  if state.settle then
-    state.settle:stop()
-  end
-  if state.native_timer then
-    state.native_timer:stop()
-  end
-  if state.native then
-    state.native.drag = nil
-  end
-  if state.first then
-    first_done() -- (nothing is drawn in a closed window)
-  end
-  if state.check then
-    state.check:stop()
+  if state.diagram then
+    state.diagram.drag = nil
   end
   if state.id then
     kitty.delete(state.id)
   end
   state.sent = nil -- the terminal no longer has the image
   state.filled = nil -- (nor are its placeholders on screen)
-  if state.chrome then
-    state.idle = state.idle or assert(vim.uv.new_timer())
-    state.idle:start(
-      M._idle_ms,
-      0,
-      vim.schedule_wrap(function()
-        if state.chrome and not valid_win() then
-          state.chrome:close()
-          state.chrome, state.ready, state.frame = nil, false, nil
-        end
-      end)
-    )
-  end
 end
 
---- Close the window and the browser.
+--- Close the window and forget the diagram.
 function M.stop()
   M.hide()
-  if state.idle then
-    state.idle:stop()
-  end
   vim.api.nvim_clear_autocmds({ group = augroup })
   vim.on_key(nil, on_key_ns)
-  if state.chrome then
-    state.chrome:close()
-    state.chrome = nil
-  end
   kitty.cleanup()
-  state.ready, state.frame, state.grid, state.native = false, nil, nil, nil
+  state.frame, state.grid, state.diagram = nil, nil, nil
 end
 
 --- Move to the window where code should open (the one the view was opened from,
@@ -1483,12 +1213,6 @@ function M.focus_code()
     end
   end
   vim.cmd("aboveleft vsplit")
-end
-
---- After jumping to code from the view: close the float (unless configured
---- otherwise), else return to the view to keep exploring.
-M._chrome = function()
-  return state.chrome, state.url
 end
 
 M._float_config = function()
@@ -1565,6 +1289,8 @@ function M.reveal(win)
   end)
 end
 
+--- After jumping to code from the view: close the float (unless configured
+--- otherwise), else return to the view to keep exploring.
 function M.after_jump()
   if not valid_win() then
     return
@@ -1574,10 +1300,9 @@ function M.after_jump()
     vim.api.nvim_set_current_win(state.win)
     return
   end
-  -- The jump answers a press (the page selects on mouse-down): it may be the
-  -- first click of a double-click (expand/collapse) or the start of a drag
-  -- (pan). Wait out the double-click time and the release, and keep the
-  -- float in those cases.
+  -- The jump answers a click: it may be the first click of a double-click
+  -- (expand/collapse). Wait out the double-click time, and keep the float
+  -- if it was one (or a drag followed).
   if not M.clicked_recently(2) then
     return M.hide() -- clicked with the keyboard
   end
@@ -1606,12 +1331,12 @@ end
 --- Information for :LFDiagramStatus / :checkhealth.
 function M.info()
   local cw, ch = kitty.cell_size()
+  local d = state.diagram
   return {
     visible = on_this_tab(),
     mode = state.mode,
-    browser = state.chrome ~= nil,
-    native = state.native ~= nil,
-    error = state.native and state.native.error,
+    uri = d and d.uri,
+    error = d and d.error,
     cell = cw and ("%dx%d px"):format(cw, ch) or nil,
   }
 end
