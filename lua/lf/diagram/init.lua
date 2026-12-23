@@ -485,6 +485,9 @@ end
 --- model can be lost, or replaced by one without layout).
 ---@param client vim.lsp.Client
 function M.on_lsp_attach(client)
+  if package.loaded["lf.diagram.view"] then
+    require("lf.diagram.view").on_lsp_attach(client)
+  end
   if state.server and client.id ~= state.lsp_client_id then
     state.lsp_client_id = client.id
     send_preferences(client)
@@ -510,6 +513,9 @@ local function follow(bufnr)
   state.opened = nil
   state.uri = uri
   refresh_all()
+  if package.loaded["lf.diagram.view"] then
+    require("lf.diagram.view").set_uri(uri)
+  end
 end
 
 --- Code → diagram: the server selects the element under the cursor when asked
@@ -665,12 +671,48 @@ local function display(mode)
       util.warn(("Cannot show the diagram in Neovim (%s); using the browser."):format(why))
       return "browser"
     end
-    if not require("lf.diagram.chrome").find() then
-      util.warn("Chrome/Chromium not found (set `diagram.chrome`); using the browser.")
-      return "browser"
-    end
   end
   return mode
+end
+
+--- For a diagram in Neovim drawn by Chrome: the browser instead if there is
+--- no Chrome.
+local function with_chrome(where)
+  if where ~= "browser" and not require("lf.diagram.chrome").find() then
+    util.warn("Chrome/Chromium not found (set `diagram.chrome`); using the browser.")
+    return "browser"
+  end
+  return where
+end
+
+local hinted = false -- told that a newer language server draws without Chrome
+
+--- Decide who draws a diagram in Neovim: `cb(true)` the language server,
+--- `cb(false)` Chrome (see `diagram.renderer`).
+---@param client vim.lsp.Client
+---@param cb fun(native: boolean)
+local function choose_renderer(client, cb)
+  local renderer = config.diagram.renderer or "auto"
+  if renderer == "chrome" then
+    return cb(false)
+  end
+  require("lf.diagram.render").supported(client, function(yes)
+    if yes then
+      return cb(true)
+    end
+    local custom = require("lf.lsp").find_jar() ~= require("lf.lsp_install").installed()
+    if renderer == "server" then
+      return util.error(
+        "This language server does not draw diagrams"
+          .. (custom and " (only lf.nvim's jar does)." or ": update it with :LFLspInstall.")
+      )
+    end
+    if not hinted and not custom then
+      hinted = true
+      util.notify("A newer language server draws diagrams without Chrome: :LFLspInstall updates it.")
+    end
+    cb(false)
+  end)
 end
 
 --- Open the diagram of the current file (starting the viewer if needed) and
@@ -695,6 +737,34 @@ function M.open(mode)
     return
   end
   state.last_display = where
+  if where ~= "browser" then
+    return choose_renderer(client, function(native)
+      if not native then
+        return M._open_with(client, bufnr, from_code, with_chrome(where))
+      end
+      if not vim.api.nvim_buf_is_valid(bufnr) then
+        return
+      end
+      state.lsp_client_id = client.id
+      state.uri, state.opened = vim.uri_from_bufnr(bufnr), nil
+      if not state.augroup then
+        setup_autocmds() -- (follow the current file)
+      end
+      require("lf.diagram.view").show_native(where, client.id, state.uri)
+    end)
+  end
+  M._open_with(client, bufnr, from_code, where)
+end
+
+--- Open the diagram (served to a browser tab, or to Chrome for the view).
+---@param client vim.lsp.Client
+---@param bufnr integer
+---@param from_code boolean
+---@param where "browser"|"split"|"float"
+function M._open_with(client, bufnr, from_code, where)
+  if not vim.api.nvim_buf_is_valid(bufnr) then
+    return
+  end
   local uri_changed = state.uri ~= vim.uri_from_bufnr(bufnr)
   state.uri = vim.uri_from_bufnr(bufnr)
   state.opened = nil
@@ -763,6 +833,11 @@ function M.close()
   M.cancel_pending_jump()
   require("lf.diagram.view").stop()
   if not state.server then
+    if state.augroup then
+      vim.api.nvim_del_augroup_by_id(state.augroup)
+      state.augroup = nil
+      setup_cursor_sync()
+    end
     return
   end
   local client = lsp_client()
@@ -856,6 +931,15 @@ end
 
 function M.status()
   local lines = {}
+  local info = package.loaded["lf.diagram.view"] and require("lf.diagram.view").info() or {}
+  if info.native then
+    lines[#lines + 1] = ("In Neovim: %s (%s), drawn by the language server%s"):format(
+      info.mode or "-",
+      info.visible and "visible" or "hidden",
+      info.error and (" (last error: " .. info.error .. ")") or ""
+    )
+    lines[#lines + 1] = "File:   " .. (state.uri and vim.fn.fnamemodify(vim.uri_to_fname(state.uri), ":~:.") or "-")
+  end
   if state.server then
     lines[#lines + 1] = "Viewer: " .. M.url()
     lines[#lines + 1] = "Tabs:   " .. vim.tbl_count(state.viewers)

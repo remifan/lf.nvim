@@ -66,12 +66,16 @@ the element in the diagram; like in VS Code, turn this on with the sidebar's
 only, under a secret path (`:LFDiagramStatus` shows the URL); over SSH, forward
 the port (`ssh -L 8765:127.0.0.1:8765 …`).
 
-With `:LFDiagram split` (or `float`) the same viewer runs in a headless Chrome
-and is drawn in a Neovim window with the kitty graphics protocol, mouse and
-keyboard included. The float stays open when a click jumps to the code, and can
-be docked to a side (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l`
-dock it and `m` centres it. This needs kitty or Ghostty (tmux works with
-`allow-passthrough on`) and Chrome/Chromium; see `:help lf-diagram-nvim`.
+With `:LFDiagram split` (or `float`) the diagram is drawn in a Neovim window
+with the kitty graphics protocol, mouse and keyboard included. The language
+server installed by `:LFLspInstall` draws it itself: no browser, and it redraws
+as you edit. Clicks jump to the code; the wheel, drag and `+` `-` zoom and pan.
+With another server, or `diagram.renderer = "chrome"`, the browser viewer runs
+in a headless Chrome instead, which also expands and collapses reactors. The
+float stays open when a click jumps to the code, and can be docked to a side
+(`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l` dock it and `m`
+centres it. This needs kitty or Ghostty (tmux works with `allow-passthrough
+on`); see `:help lf-diagram-nvim`.
 
 ![The diagram inside Neovim: click to jump to the code, double-click to expand, dock the float](assets/diagram-nvim.gif)
 
@@ -83,6 +87,7 @@ dock it and `m` centres it. This needs kitty or Ghostty (tmux works with
 | [`tree-sitter-lf/`](tree-sitter-lf) | The generated grammar and parser, plus the scanner for `{= … =}` |
 | [`html/`](html) | The KLighD diagram viewer page served by `:LFDiagram` |
 | `queries/lf/` | Highlights, injections, folds, indents, locals, text objects |
+| [`lsp-render/`](lsp-render) | Added to the language server jar: diagrams drawn as pictures, for the view in Neovim |
 | `lua/lf/` | The plugin; `lua/lf/diagram/` is the diagram server, Chrome and kitty view |
 
 The grammar in `tree-sitter-lf/` is generated from the upstream Xtext grammar:

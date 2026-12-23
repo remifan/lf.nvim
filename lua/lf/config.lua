@@ -46,8 +46,14 @@ local defaults = {
 
   diagram = {
     -- Where :LFDiagram shows the diagram: "browser", or inside Neovim in a
-    -- "split" or "float" (needs kitty or Ghostty, and Chrome/Chromium).
+    -- "split" or "float" (needs kitty or Ghostty).
     display = "browser",
+    -- Who draws the diagram inside Neovim: "server" (lf.nvim's language
+    -- server jar draws it: no browser needed; clicks jump to code, zoom and
+    -- pan, but no expanding/collapsing or options yet), "chrome" (a headless
+    -- Chrome runs the browser viewer: all of it, ~370 MB more), or "auto"
+    -- (the server when it can, else Chrome).
+    renderer = "auto",
     -- Window command for display = "split".
     split = "botright vsplit",
     -- The float for display = "float": size (fraction of the editor), border,
@@ -137,6 +143,9 @@ local function validate(o)
   vim.validate("diagram.float.position", o.diagram.float.position, function(v)
     return v == nil or v == "center" or v == "right" or v == "left" or v == "top" or v == "bottom"
   end, '"center", "right", "left", "top" or "bottom"')
+  vim.validate("diagram.renderer", o.diagram.renderer, function(v)
+    return v == "auto" or v == "server" or v == "chrome"
+  end, '"auto", "server" or "chrome"')
   vim.validate("diagram.animate", o.diagram.animate, "boolean")
   vim.validate("diagram.transfer", o.diagram.transfer, function(v)
     return v == "auto" or v == "file" or v == "stream"

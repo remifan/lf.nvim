@@ -1817,6 +1817,248 @@ test("view: a page in headless Chrome is shown and clickable in a split/float", 
   end
 end)
 
+test("view: a diagram drawn by the language server (no Chrome)", function()
+  local D, view, kitty = require("lf.diagram"), require("lf.diagram.view"), require("lf.diagram.kitty")
+  local lsp, config = require("lf.lsp"), require("lf.config")
+  local real = { detect = kitty.detect, show = kitty.show, cell_size = kitty.cell_size, delete = kitty.delete, placed = kitty.placed }
+  local saved = { require_client = lsp.require_client, get_client = lsp.get_client, by_id = vim.lsp.get_client_by_id }
+  local shown, placed = {}, {}
+  kitty.detect = function()
+    return true, "test"
+  end
+  kitty.cell_size = function()
+    return 10, 20
+  end
+  kitty.show = function(id, data, cols, rows)
+    shown[#shown + 1] = { id = id, data = data, cols = cols, rows = rows }
+    placed[id] = { cols, rows }
+  end
+  kitty.placed = function(id, _, cols, rows)
+    return placed[id] ~= nil and placed[id][1] == cols and placed[id][2] == rows
+  end
+  kitty.delete = function(id)
+    placed[id] = nil
+  end
+
+  local target = vim.uri_from_fname(fixtures .. "/Hello.lf")
+  local calls, delay, fail, picture = {}, 0, nil, 0
+  local function of(method)
+    return vim.tbl_filter(function(c)
+      return c.method == method
+    end, calls)
+  end
+  local fake = {
+    id = 4242,
+    name = "lf_ls",
+    initialized = true,
+    offset_encoding = "utf-16",
+    is_stopped = function()
+      return false
+    end,
+    notify = function() end,
+    request = function(_, method, params, cb)
+      calls[#calls + 1] = { method = method, params = vim.deepcopy(params) }
+      local res, err
+      if method == "lfnvim/version" then
+        res = 1
+      elseif method == "lfnvim/render" then
+        picture = picture + 1
+        res = fail and { error = fail }
+          or {
+            png = vim.base64.encode("picture " .. picture),
+            width = params.width,
+            height = params.height,
+            zoom = params.zoom or 2,
+            cx = params.cx or 100,
+            cy = params.cy or 50,
+            ms = 1,
+          }
+      elseif method == "lfnvim/locate" then
+        res = { uri = target, range = { start = { line = 14, character = 0 }, ["end"] = { line = 19, character = 1 } }, kind = "Reactor" }
+      else
+        err = { message = "unknown " .. method }
+      end
+      vim.defer_fn(function()
+        cb(err, res)
+      end, delay)
+      return true, #calls
+    end,
+  }
+  lsp.require_client = function()
+    return fake
+  end
+  lsp.get_client = lsp.require_client
+  vim.lsp.get_client_by_id = function(id)
+    return id == fake.id and fake or saved.by_id(id)
+  end
+  config.setup({ diagram = { port = 0 } })
+  local ok, e = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    local code_win = vim.api.nvim_get_current_win()
+    D.open("split")
+    assert(vim.wait(2000, function()
+      return #shown >= 1
+    end, 20), "a picture is shown")
+    assert(view.is_native(), "drawn by the server")
+    assert(not D.is_running(), "no diagram server (no port)")
+    local win = view.window()
+    local cols, rows = vim.api.nvim_win_get_width(win), vim.api.nvim_win_get_height(win)
+    local r = of("lfnvim/render")[1].params
+    eq({ r.uri, r.width, r.height, r.zoom }, { target, cols * 10, rows * 20, nil }, "drawn at the window's size, fitted")
+    eq({ shown[#shown].cols, shown[#shown].rows, shown[#shown].data }, { cols, rows, vim.base64.encode("picture 1") })
+
+    local function rendered(n)
+      assert(vim.wait(2000, function()
+        return #of("lfnvim/render") >= n
+      end, 10), "drawn again")
+      vim.wait(50)
+      return of("lfnvim/render")[n].params
+    end
+    -- + zooms in at the cursor: the diagram point there stays
+    vim.api.nvim_set_current_win(win)
+    vim.api.nvim_win_set_cursor(win, { 3, 0 })
+    vim.cmd("normal! 04l")
+    vim.api.nvim_feedkeys("+", "x", false)
+    r = rendered(2)
+    local x, y = 45, 50 -- centre of cell (2, 4)
+    local px, py = 100 + (x - cols * 5) / 2, 50 + (y - rows * 10) / 2
+    eq(r.zoom, 2.5, "zoomed in by a step")
+    assert(math.abs(r.cx + (x - cols * 5) / r.zoom - px) < 1e-6 and math.abs(r.cy + (y - rows * 10) / r.zoom - py) < 1e-6, "zoomed at the cursor")
+    vim.api.nvim_feedkeys("L", "x", false)
+    local after = rendered(3)
+    assert(math.abs(after.cx - (r.cx + cols * 10 / 4 / 2.5)) < 1e-6 and after.cy == r.cy, "L pans right")
+    vim.api.nvim_feedkeys("=", "x", false)
+    eq(rendered(4).zoom, nil, "= fits again")
+
+    -- <CR> jumps to the source of what is under the cursor
+    vim.api.nvim_feedkeys(vim.keycode("<CR>"), "x", false)
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/locate") == 1
+    end, 10), "asked what is there")
+    eq({ of("lfnvim/locate")[1].params.x, of("lfnvim/locate")[1].params.y }, { 45, 50 })
+    assert(vim.wait(2000, function()
+      return vim.api.nvim_win_get_cursor(code_win)[1] == 15
+    end, 10), "the code window shows the reactor")
+    eq(vim.api.nvim_get_current_win(), win, "and the split keeps the focus")
+
+    -- Changes sent to the server draw it again; several at once draw once more.
+    local n = #of("lfnvim/render")
+    delay = 100
+    for _ = 1, 3 do
+      vim.api.nvim_exec_autocmds("LspNotify", { data = { client_id = fake.id, method = "textDocument/didChange" } })
+    end
+    vim.wait(400)
+    eq(#of("lfnvim/render"), n + 1, "a change draws once")
+    vim.cmd("vertical resize -3")
+    vim.api.nvim_exec_autocmds("WinResized", {}) -- (headless Neovim does not)
+    vim.wait(50)
+    vim.cmd("vertical resize -3")
+    vim.api.nvim_exec_autocmds("WinResized", {})
+    vim.wait(400)
+    local last = of("lfnvim/render")[#of("lfnvim/render")].params
+    eq(last.width, vim.api.nvim_win_get_width(win) * 10, "the last picture has the window's new size")
+    assert(#of("lfnvim/render") <= n + 3, "one request at a time")
+    delay = 0
+
+    -- A failing picture keeps the last one
+    n = #shown
+    fail = "syntax error"
+    vim.api.nvim_feedkeys("=", "x", false)
+    vim.wait(200)
+    eq(#shown, n, "the last picture stays")
+    fail = nil
+
+    -- Another file: the diagram follows
+    vim.api.nvim_set_current_win(code_win)
+    open(fixtures .. "/lib/Lib.lf")
+    local lib = vim.uri_from_fname(fixtures .. "/lib/Lib.lf")
+    assert(vim.wait(2000, function()
+      return of("lfnvim/render")[#of("lfnvim/render")].params.uri == lib
+    end, 10), "follows the current file")
+
+    -- q hides it; :LFDiagram shows it again
+    vim.api.nvim_set_current_win(view.window())
+    vim.api.nvim_feedkeys("q", "x", false)
+    assert(not view.is_visible(), "hidden")
+    n = #of("lfnvim/render")
+    D.open("float")
+    assert(view.is_visible() and view.is_native(), "shown again, as a float")
+    assert(vim.wait(2000, function()
+      return #of("lfnvim/render") > n
+    end, 10), "drawn again")
+    eq(#of("lfnvim/version"), 1, "asked once per server whether it draws")
+  end)
+  D.close()
+  assert(not view.is_visible(), "closed")
+  for k, v in pairs(real) do
+    kitty[k] = v
+  end
+  lsp.require_client, lsp.get_client, vim.lsp.get_client_by_id = saved.require_client, saved.get_client, saved.by_id
+  config.setup({})
+  assert(ok, e)
+end)
+
+test("view: a server that cannot draw: Chrome, or an error with renderer = server", function()
+  local D, view, kitty = require("lf.diagram"), require("lf.diagram.view"), require("lf.diagram.kitty")
+  local lsp, config, chrome = require("lf.lsp"), require("lf.config"), require("lf.diagram.chrome")
+  local saved = { require_client = lsp.require_client, detect = kitty.detect, find = chrome.find, open = D._open_with }
+  local asked = 0
+  local fake = {
+    id = 4343,
+    name = "lf_ls",
+    initialized = true,
+    is_stopped = function()
+      return false
+    end,
+    request = function(_, method, _, cb)
+      asked = asked + 1
+      vim.schedule(function()
+        cb({ code = -32603, message = "The json request '" .. method .. "' is unknown." })
+      end)
+      return true, asked
+    end,
+  }
+  lsp.require_client = function()
+    return fake
+  end
+  kitty.detect = function()
+    return true, "test"
+  end
+  chrome.find = function()
+    return "/bin/true"
+  end
+  local opened
+  D._open_with = function(_, _, _, where)
+    opened = where
+  end
+  local ok, e = pcall(function()
+    open(fixtures .. "/Hello.lf")
+    config.setup({ diagram = { renderer = "server" } })
+    messages = {}
+    D.open("split")
+    assert(vim.wait(1000, function()
+      return #messages > 0
+    end, 10), "told")
+    assert(messages[1]:find("does not draw diagrams", 1, true), messages[1])
+    assert(opened == nil and not view.is_visible(), "nothing opened")
+    config.setup({ diagram = { renderer = "auto" } })
+    D.open("split")
+    assert(vim.wait(1000, function()
+      return opened ~= nil
+    end, 10), "opened")
+    eq(opened, "split", "Chrome draws it")
+    eq(asked, 1, "asked the server once")
+    opened = nil
+    config.setup({ diagram = { renderer = "chrome" } })
+    require("lf.diagram.render")._forget(fake.id)
+    D.open("split")
+    eq({ opened, asked }, { "split", 1 }, "renderer = chrome does not ask")
+  end)
+  lsp.require_client, kitty.detect, chrome.find, D._open_with = saved.require_client, saved.detect, saved.find, saved.open
+  config.setup({})
+  assert(ok, e)
+end)
+
 test("health check runs", function()
   vim.cmd("checkhealth lf")
   local text

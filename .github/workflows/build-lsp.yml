@@ -9,6 +9,11 @@ on:
         description: "Lingua Franca release tag (e.g. v0.13.0). Leave empty for the latest release."
         required: false
         type: string
+      rebuild:
+        description: "Build and publish again even if this version's jar is already published (e.g. after changing lsp-render/)."
+        required: false
+        type: boolean
+        default: false
 
 # Jobs get write access only where they need it: the build runs upstream's
 # Gradle build and has a read-only token.
@@ -31,6 +36,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_VERSION: ${{ inputs.lf_version }}
+          INPUT_REBUILD: ${{ inputs.rebuild }}
         run: |
           version="$INPUT_VERSION"
           if [ -z "$version" ]; then
@@ -47,7 +53,7 @@ jobs:
           echo "jar_name=$jar_name" >> "$GITHUB_OUTPUT"
 
           existing=$(gh release view artifacts --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null || true)
-          if grep -qxF "$jar_name" <<<"$existing"; then
+          if [ "$INPUT_REBUILD" != "true" ] && grep -qxF "$jar_name" <<<"$existing"; then
             echo "$jar_name already published, skipping."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
@@ -79,20 +85,35 @@ jobs:
           path: lingua-franca
           persist-credentials: false
 
+      # lf.nvim's addition to the server (lsp-render/): diagrams as pictures
+      - name: Checkout lf.nvim
+        uses: actions/checkout@v7
+        with:
+          path: lfnvim
+          persist-credentials: false
+
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: 17
 
+      # (lfd's libraries: KLighD's Piccolo jars, of the same KLighD version)
       - name: Build LSP shadow jar
         working-directory: lingua-franca
-        run: ./gradlew :lsp:shadowJar
+        run: ./gradlew :lsp:shadowJar :cli:lfd:installDist
+
+      - name: Add diagram rendering
+        run: |
+          jars=(lingua-franca/lsp/build/libs/lsp-*-all.jar)
+          lfnvim/lsp-render/build.sh "${jars[0]}" lingua-franca/cli/lfd/build/install/lfd/lib "$JAR_NAME"
 
       - name: Smoke test
         run: |
-          jars=(lingua-franca/lsp/build/libs/lsp-*-all.jar)
-          cp "${jars[0]}" "$JAR_NAME"
           unzip -l "$JAR_NAME" | grep -q 'org/lflang/diagram/lsp/LanguageDiagramServer.class'
+          unzip -l "$JAR_NAME" | grep -q 'org/lflang/diagram/lsp/NvimRenderExtension.class'
+          unzip -l "$JAR_NAME" | grep -q 'de/cau/cs/kieler/klighd/piccolo/export/AbstractOffscreenRenderer.class'
+          unzip -p "$JAR_NAME" META-INF/MANIFEST.MF | grep -q 'Main-Class: org.lflang.diagram.lsp.NvimDiagramServer'
+          python3 -I lfnvim/lsp-render/smoke.py "$JAR_NAME"
 
       - uses: actions/upload-artifact@v7
         with:

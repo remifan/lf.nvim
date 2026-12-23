@@ -72,6 +72,7 @@ Defaults:
       },
       diagram = {
         display = "browser",        -- or "split"/"float", see |lf-diagram-nvim|
+        renderer = "auto",          -- in Neovim: "server" or "chrome" draws
         split = "botright vsplit",  -- window command for "split"
         float = { width = 0.8, height = 0.8, border = "rounded",
                   position = "center", -- or docked: "right"/"left"/"top"/"bottom"
@@ -241,15 +242,25 @@ Set `vim.g.lf_diagram_debug = true` to log the messages exchanged to
 Diagrams inside Neovim                                        *lf-diagram-nvim*
 
 With `diagram.display = "split"` or `"float"` (or `:LFDiagram split`) the
-diagram is shown in a window instead of the browser. A headless Chrome renders
-the same viewer and the window shows it as an image with the kitty graphics
-protocol, so the diagram looks and behaves as in the browser: navigation in
-both directions, the sidebar, expanding and collapsing reactors.
+diagram is shown in a window instead of the browser, as an image with the
+kitty graphics protocol. Who draws it (`diagram.renderer`):
+
+  - "server": the language server itself, when it is lf.nvim's jar
+    (|:LFLspInstall|; jars from elsewhere can't). No browser, no port; the
+    picture is redrawn at the window's size and after each change. Clicking
+    an element jumps to its code; wheel, `+`/`-`, drag and `H J K L` zoom and
+    pan, `=` fits. Not yet: expanding and collapsing reactors, the options
+    sidebar, code → diagram selection, <Tab>.
+  - "chrome": a headless Chrome runs the browser viewer, so the diagram looks
+    and behaves as in the browser: navigation in both directions, the
+    sidebar, expanding and collapsing reactors. It takes ~370 MB more.
+  - "auto" (default): the server when it can, else Chrome.
 
 Requirements:
   - a terminal supporting kitty graphics with Unicode placeholders: kitty
     0.28+ or Ghostty, and 'termguicolors' (recommended)
-  - Chrome or Chromium (`diagram.chrome`, `$CHROME_PATH`, or found in $PATH)
+  - for "chrome": Chrome or Chromium (`diagram.chrome`, `$CHROME_PATH`, or
+    found in $PATH)
   - inside tmux: passthrough and true colour for the outer terminal: >tmux
         set -g allow-passthrough on
         set -as terminal-features ",xterm-kitty:RGB"
