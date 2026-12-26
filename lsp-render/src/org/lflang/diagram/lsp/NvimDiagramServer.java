@@ -26,11 +26,11 @@ import org.eclipse.xtext.ide.server.LanguageServerImpl;
 import org.eclipse.xtext.service.AbstractGenericModule;
 import org.eclipse.xtext.util.Modules2;
 import org.lflang.generator.LanguageServerMessageReporter;
-import org.lflang.ide.LFIdeSetup;
 
 /**
  * The Lingua Franca language and diagram server (upstream's LanguageDiagramServer), with one more
- * extension: diagrams drawn as PNG images for Neovim (see NvimRenderExtension).
+ * extension: diagrams drawn as PNG images for Neovim (see NvimRenderExtension); and with
+ * the kinds of symbols (see LFSymbolKinds, LFServerSetup).
  */
 public class NvimDiagramServer extends AbstractLanguageServer {
 
@@ -77,7 +77,7 @@ public class NvimDiagramServer extends AbstractLanguageServer {
     public List<ILanguageServerExtension> getLanguageServerExtensions() {
       constraints = injector.getInstance(LayeredInteractiveLanguageServerExtension.class);
       rectPack = injector.getInstance(RectpackingInteractiveLanguageServerExtension.class);
-      lfExtension = injector.getInstance(LFLanguageServerExtension.class);
+      lfExtension = injector.getInstance(LFServerSetup.Extension.class);
       render = new NvimRenderExtension();
       return List.of(
           injector.getInstance(Registration.class), constraints, rectPack, lfExtension, render);
@@ -102,7 +102,7 @@ public class NvimDiagramServer extends AbstractLanguageServer {
   private static class LanguageRegistration implements ILanguageRegistration {
     @Override
     public void bindAndRegisterLanguages() {
-      LFIdeSetup.doSetup();
+      LFServerSetup.doRegister();
     }
   }
 

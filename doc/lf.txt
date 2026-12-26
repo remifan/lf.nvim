@@ -187,6 +187,12 @@ The jar is the first one found in:
 
 Build it with `./gradlew :lsp:shadowJar` in a lingua-franca checkout.
 
+The jar |:LFLspInstall| downloads is upstream's server with lf.nvim's
+additions: diagrams drawn for Neovim (|lf-diagram-nvim|), the kinds of symbols
+in symbol lists (reactors are classes, inputs and outputs interfaces, ...;
+upstream's are all properties), and completion and rename that keep working
+after the build of a federated program.
+
 The client is named `lf_ls`; use `lsp.on_attach` or an |LspAttach| autocmd
 for your own mappings. Progress is published as |LspProgress| events.
 

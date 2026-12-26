@@ -1,4 +1,5 @@
-"""Start a language server jar, open a small LF file, and check lfnvim/render and lfnvim/locate.
+"""Start a language server jar, open a small LF file, and check lfnvim/render, lfnvim/locate, the
+kinds of symbols, and completion after the build of a federated program.
 
 Usage: python3 -I smoke.py JAR
 """
@@ -29,6 +30,9 @@ main reactor Smoke {
   s.out -> k.in
 }
 """
+
+# (no-compile: only generate the code)
+FEDERATED = PROGRAM.replace("target C\n", "target C { no-compile: true }\n").replace("main reactor", "federated reactor").replace("Smoke", "Fed")
 
 
 def main(jar):
@@ -109,6 +113,50 @@ def run(proc, uri, root):
     found = request("lfnvim/locate", {"uri": uri, "x": 400, "y": 200})
     # (the middle of the picture: the main reactor or one inside it)
     assert found and found["uri"].endswith("Smoke.lf"), "locate: %r" % found
+    def document_symbols(uri):
+        found = {}
+
+        def add(items):
+            for s in items:
+                found[s["name"]] = s["kind"]
+                add(s.get("children") or [])
+
+        add(s.get("right", s) for s in request("textDocument/documentSymbol", {"textDocument": {"uri": uri}}))
+        return found
+
+    symbols = document_symbols(uri)
+    # (LSP's numbers: 2 module, 5 class, 11 interface, 19 object)
+    expected = {"C": 2, "Source": 5, "Source.out": 11, "Sink": 5, "Sink.in": 11, "Smoke": 5, "Smoke.s": 19, "Smoke.k": 19}
+    assert symbols == expected, "symbols: %r" % symbols
+    in_workspace = {s["name"]: s["kind"] for s in request("workspace/symbol", {"query": "Sink"})}
+    assert in_workspace.get("Sink") == 5, "workspace symbols: %r" % in_workspace
+
+    # The build of a federated program must leave the editor services as they were (see LFServerSetup).
+    fed = FEDERATED
+    fed_path = os.path.join(root, "src", "Fed.lf")
+    with open(fed_path, "w") as f:
+        f.write(fed)
+    fed_uri = "file://" + fed_path
+    send(
+        {
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {"textDocument": {"uri": fed_uri, "languageId": "lf", "version": 1, "text": fed}},
+        }
+    )
+
+    def services():
+        at = {"line": fed.count("\n") - 1, "character": 0}
+        items = request("textDocument/completion", {"textDocument": {"uri": fed_uri}, "position": at})
+        return len(items["items"]), document_symbols(fed_uri)
+
+    before = services()
+    assert before[0] > 0, "no completion"
+    built = request("generator/build", {"uri": fed_uri, "json": ""})
+    assert os.path.isdir(os.path.join(root, "fed-gen", "Fed")), "federated build: %s" % built
+    after = services()
+    assert after == before, "after a federated build: %r, before: %r" % (after, before)
+
     request("shutdown", None)
     send({"jsonrpc": "2.0", "method": "exit"})
     print("render: %d bytes in %d ms; locate: %s at line %d" % (len(png), r["ms"], found["kind"], found["range"]["start"]["line"] + 1))

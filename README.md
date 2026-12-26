@@ -88,7 +88,7 @@ on`); see `:help lf-diagram-nvim`.
 | [`tree-sitter-lf/`](tree-sitter-lf) | The generated grammar and parser, plus the scanner for `{= … =}` |
 | [`html/`](html) | The KLighD diagram viewer page served by `:LFDiagram` |
 | `queries/lf/` | Highlights, injections, folds, indents, locals, text objects |
-| [`lsp-render/`](lsp-render) | Added to the language server jar: diagrams drawn as pictures, for the view in Neovim |
+| [`lsp-render/`](lsp-render) | Added to the language server jar: diagrams drawn as pictures, for the view in Neovim; the kinds of symbols |
 | `lua/lf/` | The plugin; `lua/lf/diagram/` is the viewer's server and the view in Neovim |
 
 The grammar in `tree-sitter-lf/` is generated from the upstream Xtext grammar:
