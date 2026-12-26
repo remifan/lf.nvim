@@ -4,7 +4,7 @@ Neovim support for [Lingua Franca](https://www.lf-lang.org/) (v0.13.0, `.lf` and
 
 ![The diagram inside Neovim: double-click to expand, click to jump to the code, the options, docking the float, and the code cursor highlighting its element](assets/diagram-nvim.gif)
 
-<sub>The demos use the Neovim setup and theme from [remifan/dotconfig](https://github.com/remifan/dotconfig).</sub>
+<sub>The demos use the Neovim setup and theme from [remifan/nvimconf](https://github.com/remifan/nvimconf).</sub>
 
 - Tree-sitter highlighting, with `{= … =}` code blocks highlighted in the target language
 - The LF language server: diagnostics, completion, hover, go-to-definition, symbols, …
