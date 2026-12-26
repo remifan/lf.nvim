@@ -2,15 +2,15 @@
 
 Neovim support for [Lingua Franca](https://www.lf-lang.org/) (v0.13.0, `.lf` and `.ulf`).
 
-![lf.nvim demo](assets/preview.gif)
+![The diagram inside Neovim: double-click to expand, click to jump to the code, the options, docking the float, and the code cursor highlighting its element](assets/diagram-nvim.gif)
 
 <sub>The demos use the Neovim setup and theme from [remifan/dotconfig](https://github.com/remifan/dotconfig).</sub>
 
 - Tree-sitter highlighting, with `{= … =}` code blocks highlighted in the target language
-- The LF language server: diagnostics, completion, hover, go-to-definition, …
+- The LF language server: diagnostics, completion, hover, go-to-definition, symbols, …
 - Build and run programs, with errors in the quickfix list
-- Interactive reactor diagrams, synced both ways with the editor, in the browser
-  or right inside Neovim (kitty/Ghostty)
+- Interactive reactor diagrams, synced both ways with the editor, right inside
+  Neovim (kitty/Ghostty) or in the browser
 - Library browser that inserts `import` statements, and an AST viewer
 
 ## Requirements
@@ -59,26 +59,34 @@ All options are listed in `:help lf-configuration`.
 
 See `:help lf-commands` for the rest.
 
-**Diagrams.** `:LFDiagram` serves the KLighD viewer from Neovim itself (no
-sidecar process). Clicking an element jumps to its code. Moving the cursor selects
-the element in the diagram; like in VS Code, turn this on with the sidebar's
-*Text Selects Diagram* or `:LFDiagramSync`. The viewer listens on 127.0.0.1
-only, under a secret path (`:LFDiagramStatus` shows the URL); over SSH, forward
-the port (`ssh -L 8765:127.0.0.1:8765 …`).
-
-With `:LFDiagram split` (or `float`) the diagram is drawn in a Neovim window
-with the kitty graphics protocol, mouse and keyboard included. The language
-server installed by `:LFLspInstall` draws it itself: no browser and no port, so
-each Neovim has its own, and it redraws as you edit (another server shows it in
-the browser instead). Clicks jump to the code, a double-click expands a reactor,
-`o` changes the diagram options, and with `:LFDiagramSync` on the cursor in the
-code highlights its element; the wheel, drag and `+` `-` zoom and pan. The
+**Diagrams in Neovim.** `:LFDiagram split` (or `float`) draws the diagram in a
+Neovim window with the kitty graphics protocol, mouse and keyboard included. The
+language server installed by `:LFLspInstall` draws it itself: no browser and no
+port, so each Neovim has its own, and it redraws as you edit (another server shows
+it in the browser instead). Clicks jump to the code, a double-click expands a
+reactor, `o` changes the diagram options, and with `:LFDiagramSync` on the cursor
+in the code highlights its element; the wheel, drag and `+` `-` zoom and pan. The
 float stays open when a click jumps to the code, and can be docked to a side
 (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l` dock it and `m`
 centres it. This needs kitty or Ghostty (tmux works with `allow-passthrough
-on`); see `:help lf-diagram-nvim`.
+on`); see `:help lf-diagram-nvim`. To make it the default, set
+`diagram.display` to `"split"` or `"float"`.
 
-![The diagram inside Neovim: double-click to expand, click to jump to the code, the options, docking the float, and the code cursor highlighting its element](assets/diagram-nvim.gif)
+**Diagrams in the browser.** `:LFDiagram` serves the KLighD viewer from Neovim
+itself (no sidecar process), and works in any terminal. Clicking an element jumps
+to its code. Moving the cursor selects the element in the diagram; like in VS Code,
+turn this on with the sidebar's *Text Selects Diagram* or `:LFDiagramSync`. The
+viewer listens on 127.0.0.1 only, under a secret path (`:LFDiagramStatus` shows the
+URL); over SSH, forward the port (`ssh -L 8765:127.0.0.1:8765 …`).
+
+**Symbols.** Neovim's `gO` lists the symbols of a file. With
+[Telescope](https://github.com/nvim-telescope/telescope.nvim),
+`:Telescope lsp_document_symbols` adds filtering and a preview. The server installed
+by `:LFLspInstall` tells their kinds apart: reactors are classes, instances objects,
+inputs and outputs interfaces, timers and actions events, state variables fields. So
+typing `:class:` lists only the reactors.
+
+![The symbols of a file in Telescope: filtering by name, previewing, jumping to one, and listing only the reactors](assets/symbols.gif)
 
 ## Development
 
