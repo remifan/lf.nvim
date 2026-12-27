@@ -1927,6 +1927,43 @@ test("view: a diagram drawn by the language server", function()
     eq(menu, { "[ ] Appearance › Reaction Names", "    Reactor Parameters: None" })
     eq(of("lfnvim/setOption")[1].params, { id = "K1", value = true })
 
+    -- A right-click on the diagram lists them too, from any window, instead of
+    -- opening Neovim's menu; one beside the diagram is left alone.
+    local mousepos, popups = vim.fn.getmousepos, 0
+    local popup_au = vim.api.nvim_create_autocmd("MenuPopup", {
+      callback = function()
+        popups = popups + 1
+      end,
+    })
+    local mouse_win = win
+    vim.fn.getmousepos = function()
+      return { winid = mouse_win, winrow = 2, wincol = 3 }
+    end
+    local listed = 0
+    vim.ui.select = function(items)
+      listed = listed + #items
+    end
+    vim.api.nvim_set_current_win(code_win)
+    vim.api.nvim_feedkeys(vim.keycode("<RightMouse><RightRelease>"), "x", false)
+    assert(vim.wait(2000, function()
+      return listed > 0
+    end, 10), "a right-click lists the options")
+    eq({ listed, popups }, { 2, 0 }, "once, without Neovim's menu")
+    eq(vim.api.nvim_get_current_win(), code_win, "the focus stays")
+    mouse_win = code_win
+    vim.api.nvim_feedkeys(vim.keycode("<RightMouse><RightRelease>"), "x", false)
+    vim.wait(100)
+    eq(listed, 2, "not for a right-click in the code")
+    -- Clicks on a list shown over the diagram are not for the diagram.
+    mouse_win = win
+    local located = #of("lfnvim/locate")
+    vim.api.nvim_feedkeys(":" .. vim.keycode("<LeftMouse><LeftRelease><Esc>"), "x", false)
+    vim.wait(100)
+    eq(#of("lfnvim/locate"), located, "a click while a prompt is open")
+    vim.fn.getmousepos, vim.ui.select = mousepos, select
+    vim.api.nvim_del_autocmd(popup_au)
+    vim.api.nvim_set_current_win(win)
+
     -- A click while a picture is being drawn: the click's selection wins
     vim.wait(300) -- (pictures still being drawn)
     view.select_at(target, { line = 3, character = 0 })

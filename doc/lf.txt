@@ -297,8 +297,8 @@ in the diagram the same key hides it. Each file's diagram is drawn by the
 language server of its project.
 
 Mouse: click, double-click, drag (pan) and wheel (zoom) work as in the
-browser, also when another window has the focus. Keys in the window (the
-cursor is the pointer):
+browser, also when another window has the focus; a right-click lists the
+diagram options. Keys in the window (the cursor is the pointer):
 
     <CR>        click the element under the cursor
     za          expand/collapse the reactor under the cursor

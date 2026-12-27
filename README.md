@@ -64,7 +64,7 @@ Neovim window with the kitty graphics protocol, mouse and keyboard included. The
 language server installed by `:LFLspInstall` draws it itself: no browser and no
 port, so each Neovim has its own, and it redraws as you edit (another server shows
 it in the browser instead). Clicks jump to the code, a double-click expands a
-reactor, `o` changes the diagram options, and with `:LFDiagramSync` on the cursor
+reactor, `o` or a right-click changes the diagram options, and with `:LFDiagramSync` on the cursor
 in the code highlights its element; the wheel, drag and `+` `-` zoom and pan. The
 float stays open when a click jumps to the code, and can be docked to a side
 (`diagram.float.position = "bottom"`); in it, `h` `j` `k` `l` dock it and `m`

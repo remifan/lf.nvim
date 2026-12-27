@@ -46,7 +46,8 @@ local KEYS = {
   { "m", "float: back to the middle" },
   { "<C-w>+ -", "taller / shorter (<C-w>< >: narrower / wider)" },
   { "q", "close the window" },
-  { "mouse", "click, double-click (expand), drag to pan, wheel to zoom" },
+  { "mouse", "click, double-click (expand), drag to pan, wheel to zoom," },
+  { "", "right-click for the options" },
 }
 
 ---@class lf.ViewDiagram  what is shown, and how
@@ -894,8 +895,8 @@ local on_key_ns = vim.api.nvim_create_namespace("lf.diagram.view.mouse")
 local MOUSE ---@type table<string, string>
 
 --- Mouse events over the view (whichever window is current). Clicks still
---- reach Neovim (focus, cursor); drags, wheel and double-clicks are consumed
---- so they don't select or scroll in the buffer.
+--- reach Neovim (focus, cursor); drags, wheel, double-clicks and right-clicks
+--- are consumed so they don't select, scroll or open Neovim's menu for text.
 ---@param key string
 ---@param typed string
 function on_key(key, typed)
@@ -907,6 +908,9 @@ function on_key(key, typed)
       ["<LeftRelease>"] = "release",
       ["<ScrollWheelUp>"] = "zoom_in",
       ["<ScrollWheelDown>"] = "zoom_out",
+      ["<RightMouse>"] = "menu",
+      ["<RightDrag>"] = "none",
+      ["<RightRelease>"] = "none",
     }) do
       MOUSE[vim.keycode(k)] = v
     end
@@ -921,6 +925,9 @@ function on_key(key, typed)
   local kind = MOUSE[typed] or MOUSE[key]
   if not kind or not valid_win() then
     return
+  end
+  if vim.fn.mode():find("^[cr]") then
+    return -- for a prompt or a list (the options, ...) shown over the view
   end
   local row, col = mouse_cell()
   local p = state.pressed
@@ -947,7 +954,9 @@ function on_key(key, typed)
     drag(row, col)
   elseif kind == "release" then
     release(row, col)
-  else
+  elseif kind == "menu" then
+    vim.schedule(options_menu)
+  elseif kind ~= "none" then
     zoom_at(row, col, kind == "zoom_in" and ZOOM_STEP or 1 / ZOOM_STEP)
   end
   if consume then
